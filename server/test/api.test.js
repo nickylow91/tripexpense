@@ -66,6 +66,9 @@ describe('TripExpense API Integration', () => {
   let davidGuestMemberId;
   let receiptFilename;
 
+  let sentEmails = [];
+  let lastTransportConfig = null;
+
   before(async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tripexpense-test-'));
     uploadDir = path.join(tmpDir, 'uploads');
@@ -73,6 +76,15 @@ describe('TripExpense API Integration', () => {
       dataDir: tmpDir,
       uploadDir,
       cookieSecure: 'false',
+      transportFactory: (cfg) => {
+        lastTransportConfig = cfg;
+        return {
+          async sendMail(message) {
+            sentEmails.push(message);
+            return { messageId: `<mock-${sentEmails.length}@tripexpense.test>` };
+          },
+        };
+      },
     });
     db = created.db;
     server = created.app.listen(0, '127.0.0.1');
@@ -352,6 +364,190 @@ describe('TripExpense API Integration', () => {
       ).status,
       403
     );
+  });
+
+  it('supports trip fixed exchange rates, foreign-currency expenses, recalculation, and all 12 receipt categories', async () => {
+    // Reject setting a rate for the trip's base currency (MYR)
+    const badRate = await aliceClient.request('PUT', `/api/trips/${tripId}/rates/MYR`, {
+      json: { rateToBase: 1 },
+    });
+    assert.equal(badRate.status, 400);
+
+    // Bob (read-only) cannot configure fixed rates
+    assert.equal(
+      (await bobClient.request('PUT', `/api/trips/${tripId}/rates/JPY`, { json: { rateToBase: 0.03 } }))
+        .status,
+      403
+    );
+
+    // Alice saves fixed rate 1 JPY = 0.03 MYR
+    const setRate = await aliceClient.request('PUT', `/api/trips/${tripId}/rates/JPY`, {
+      json: { rateToBase: 0.03, note: 'Agreed group cash rate' },
+    });
+    assert.equal(setRate.status, 200);
+
+    // Create expense in JPY 5,000.00 using saved fixed rate -> MYR 150.00
+    const fxExp = await aliceClient.request('POST', `/api/trips/${tripId}/expenses`, {
+      json: {
+        title: 'Shinkansen Tickets',
+        category: 'flight',
+        originalCurrency: 'JPY',
+        originalAmountCents: 500000,
+        spentAt: '2026-12-26T16:00:00.000Z',
+        paidFromPool: false,
+        paidByMemberId: aliceMemberId,
+        splitType: 'equal',
+        splits: [{ memberId: aliceMemberId }, { memberId: bobMemberId }],
+      },
+    });
+    assert.equal(fxExp.status, 201);
+    const fxData = (await fxExp.json()).expense;
+    assert.equal(fxData.originalCurrency, 'JPY');
+    assert.equal(fxData.originalAmountCents, 500000);
+    assert.equal(fxData.exchangeRate, 0.03);
+    assert.equal(fxData.amountCents, 15000);
+    assert.equal(fxData.splits[0].amountCents, 7500);
+    assert.equal(fxData.category, 'flight');
+
+    // Save-as-trip-rate directly from an expense in SGD
+    const sgdExp = await aliceClient.request('POST', `/api/trips/${tripId}/expenses`, {
+      json: {
+        title: 'Airport Coffee',
+        category: 'drinks',
+        originalCurrency: 'SGD',
+        originalAmountCents: 1000,
+        exchangeRate: 3.3,
+        saveAsTripRate: true,
+        paidFromPool: false,
+        paidByMemberId: aliceMemberId,
+        splitType: 'equal',
+        splits: [{ memberId: aliceMemberId }, { memberId: bobMemberId }],
+      },
+    });
+    assert.equal(sgdExp.status, 201);
+    assert.equal((await sgdExp.json()).expense.amountCents, 3300);
+
+    const ratesList = await (await bobClient.request('GET', `/api/trips/${tripId}/rates`)).json();
+    assert.equal(ratesList.rates.length, 2);
+
+    // Update JPY rate to 0.032 with recalculateExisting: true -> 5000 * 0.032 = MYR 160.00
+    const recalc = await aliceClient.request('PUT', `/api/trips/${tripId}/rates/JPY`, {
+      json: { rateToBase: 0.032, recalculateExisting: true },
+    });
+    assert.equal(recalc.status, 200);
+    assert.equal((await recalc.json()).recalculatedCount, 1);
+
+    const listAfter = await (await bobClient.request('GET', `/api/trips/${tripId}/expenses`)).json();
+    const updatedFx = listAfter.expenses.find((e) => e.id === fxData.id);
+    assert.equal(updatedFx.amountCents, 16000);
+    assert.equal(updatedFx.splits[0].amountCents, 8000);
+
+    // CSV includes Original Currency / Original Amount / Exchange Rate columns
+    const csvRes = await bobClient.request('GET', `/api/trips/${tripId}/export.csv`);
+    const csvText = await csvRes.text();
+    assert.ok(csvText.includes('Original Currency'));
+    assert.ok(csvText.includes('JPY,5000.00,0.032,MYR,160.00'));
+
+    // Verify all 12 categories are accepted
+    for (const cat of ['food', 'drinks', 'transport', 'flight', 'accommodation', 'activities', 'tickets', 'groceries', 'shopping', 'fuel', 'health', 'other']) {
+      const r = await aliceClient.request('POST', `/api/trips/${tripId}/expenses`, {
+        json: {
+          title: `Cat ${cat}`,
+          category: cat,
+          amountCents: 100,
+          paidFromPool: false,
+          paidByMemberId: aliceMemberId,
+          splitType: 'equal',
+          splits: [{ memberId: aliceMemberId }],
+        },
+      });
+      assert.equal(r.status, 201);
+      assert.equal((await r.json()).expense.category, cat);
+    }
+
+    // Delete SGD saved rate cleanly
+    assert.equal((await aliceClient.request('DELETE', `/api/trips/${tripId}/rates/SGD`)).status, 200);
+  });
+
+  it('manages encrypted SMTP settings and sends/accepts web app email invitations', async () => {
+    // Non-admin cannot access SMTP settings
+    assert.equal((await aliceClient.request('GET', '/api/admin/smtp')).status, 403);
+
+    // Save SMTP config
+    const saveSmtp = await adminClient.request('PUT', '/api/admin/smtp', {
+      json: {
+        enabled: true,
+        host: 'smtp.example.com',
+        port: 587,
+        secure: false,
+        username: 'mailer@example.com',
+        password: 'SuperSecretSmtpPassword',
+        fromName: 'TripExpense Bot',
+        fromEmail: 'noreply@example.com',
+        appBaseUrl: 'https://trips.example.com',
+      },
+    });
+    assert.equal(saveSmtp.status, 200);
+    const smtpPublic = (await saveSmtp.json()).smtp;
+    assert.equal(smtpPublic.enabled, true);
+    assert.equal(smtpPublic.hasPassword, true);
+    assert.equal('password' in smtpPublic, false);
+    assert.equal('password_enc' in smtpPublic, false);
+
+    // Password is encrypted at rest in SQLite
+    const rawRow = db.prepare('SELECT password_enc FROM smtp_settings WHERE id = 1').get();
+    assert.ok(rawRow.password_enc.startsWith('aes256gcm$'));
+    assert.equal(rawRow.password_enc.includes('SuperSecretSmtpPassword'), false);
+
+    // Send test email
+    sentEmails = [];
+    const testMail = await adminClient.request('POST', '/api/admin/smtp/test', {
+      json: { to: 'owner@example.com' },
+    });
+    assert.equal(testMail.status, 200);
+    assert.equal(sentEmails.length, 1);
+    assert.equal(sentEmails[0].to, 'owner@example.com');
+    assert.equal(lastTransportConfig.auth.pass, 'SuperSecretSmtpPassword');
+
+    // Create & invite new member directly into the trip with email
+    const inviteRes = await adminClient.request('POST', `/api/trips/${tripId}/members`, {
+      json: {
+        createAccount: true,
+        username: 'diana',
+        displayName: 'Diana Lim',
+        email: 'diana@example.com',
+        accessLevel: 'write',
+        sendInvite: true,
+      },
+    });
+    assert.equal(inviteRes.status, 201);
+    const invData = await inviteRes.json();
+    assert.equal(invData.inviteSent, true);
+    assert.ok(invData.inviteUrl.startsWith('https://trips.example.com/?invite='));
+    assert.equal(sentEmails.length, 2);
+    assert.ok(sentEmails[1].text.includes('Penang Food Trip'));
+
+    const token = new URL(invData.inviteUrl).searchParams.get('invite');
+    const dianaClient = new HttpClient(baseUrl);
+
+    // Lookup valid invite
+    const lookupRes = await dianaClient.request('GET', `/api/auth/invite/${token}`);
+    assert.equal(lookupRes.status, 200);
+    const lookupBody = await lookupRes.json();
+    assert.equal(lookupBody.invitation.username, 'diana');
+    assert.equal(lookupBody.invitation.tripName, 'Penang Food Trip');
+
+    // Accept invite -> sets password & signs in
+    const acceptRes = await dianaClient.request('POST', `/api/auth/invite/${token}/accept`, {
+      json: { password: 'DianaSecurePassword2026!' },
+    });
+    assert.equal(acceptRes.status, 200);
+    const acceptBody = await acceptRes.json();
+    assert.equal(acceptBody.user.username, 'diana');
+    assert.equal((await dianaClient.request('GET', `/api/trips/${tripId}`)).status, 200);
+
+    // Reusing invite token fails with 410 Gone
+    assert.equal((await dianaClient.request('GET', `/api/auth/invite/${token}`)).status, 410);
   });
 
   it('prevents deleting referenced members, allows deleting unreferenced guest, and cascades trip delete cleanly', async () => {

@@ -7,6 +7,59 @@ export class AccountingError extends Error {
 }
 
 /**
+ * Convert a positive integer amount in original currency cents into trip base currency cents
+ * using a positive finite exchange rate (1 originalCurrency = exchangeRate baseCurrency).
+ */
+export function convertToBaseCents(originalAmountCents, exchangeRate) {
+  if (!Number.isInteger(originalAmountCents) || originalAmountCents <= 0) {
+    throw new AccountingError('Original amount must be a positive integer in cents');
+  }
+  const rate = Number(exchangeRate);
+  if (!Number.isFinite(rate) || rate <= 0) {
+    throw new AccountingError('Exchange rate must be a positive number');
+  }
+  const converted = Math.round(originalAmountCents * rate);
+  if (!Number.isSafeInteger(converted) || converted < 1) {
+    throw new AccountingError('Converted amount is too small (less than 0.01 in trip currency)');
+  }
+  return converted;
+}
+
+/**
+ * Rescale an existing list of exact splits proportionally to match a new total amountCents,
+ * preserving zero-cent entries at 0 and ensuring exact sum equality.
+ */
+export function rescaleExactSplits(existingSplits, newAmountCents) {
+  const positives = existingSplits.filter((s) => Number(s.amountCents ?? s.amount_cents) > 0);
+  if (positives.length === 0) {
+    return computeSplits({
+      amountCents: newAmountCents,
+      splitType: 'equal',
+      splits: existingSplits.map((s) => ({ memberId: s.memberId ?? s.member_id })),
+    });
+  }
+  const rescaledPositives = computeSplits({
+    amountCents: newAmountCents,
+    splitType: 'shares',
+    splits: positives.map((s) => ({
+      memberId: s.memberId ?? s.member_id,
+      shareWeight: Number(s.amountCents ?? s.amount_cents),
+    })),
+  });
+  const byId = new Map(rescaledPositives.map((s) => [s.memberId, s.amountCents]));
+  return existingSplits
+    .map((s) => {
+      const memberId = s.memberId ?? s.member_id;
+      return {
+        memberId,
+        amountCents: byId.get(memberId) ?? 0,
+        shareWeight: 1,
+      };
+    })
+    .sort((a, b) => a.memberId - b.memberId);
+}
+
+/**
  * Compute deterministic integer-cent splits whose sum equals amountCents exactly.
  * @param {{ amountCents: number, splitType: 'equal'|'exact'|'shares', splits: Array<{ memberId: number, amountCents?: number, shareWeight?: number }> }} params
  */

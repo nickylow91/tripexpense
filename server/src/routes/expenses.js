@@ -1,7 +1,7 @@
 import express from 'express';
 import { withTransaction } from '../db.js';
 import { requireAuth, requireTripAccess } from '../middleware/auth.js';
-import { AccountingError, computeSplits } from '../services/accounting.js';
+import { AccountingError, computeSplits, convertToBaseCents } from '../services/accounting.js';
 import { deleteReceiptFile, validateAndSaveReceipt } from '../services/uploads.js';
 import {
   asyncHandler,
@@ -14,22 +14,31 @@ import {
 
 const VALID_CATEGORIES = new Set([
   'food',
+  'drinks',
   'transport',
+  'flight',
   'accommodation',
   'activities',
-  'shopping',
-  'groceries',
   'tickets',
+  'groceries',
+  'shopping',
+  'fuel',
+  'health',
   'other',
 ]);
 
-function formatExpense(row, splits, memberMap) {
+const CURRENCY_RE = /^[A-Z0-9]{2,8}$/;
+
+function formatExpense(row, splits, memberMap, tripCurrency) {
   return {
     id: row.id,
     tripId: row.trip_id,
     title: row.title,
     category: row.category,
     amountCents: row.amount_cents,
+    originalCurrency: row.original_currency || tripCurrency,
+    originalAmountCents: row.original_amount_cents ?? row.amount_cents,
+    exchangeRate: Number(row.exchange_rate ?? 1),
     spentAt: row.spent_at,
     paidFromPool: Boolean(row.paid_from_pool),
     paidByMemberId: row.paid_by_member_id,
@@ -50,7 +59,10 @@ function formatExpense(row, splits, memberMap) {
   };
 }
 
-function normalizeExpensePayload(db, tripId, body) {
+function normalizeExpensePayload(db, trip, body) {
+  const tripId = trip.id;
+  const baseCurrency = trip.currency;
+
   const title = String(body?.title || '').trim();
   if (!title || title.length > 120) {
     throw httpError(400, 'Expense title is required (max 120 characters)');
@@ -59,7 +71,54 @@ function normalizeExpensePayload(db, tripId, body) {
   const rawCategory = String(body?.category || 'other').trim().toLowerCase();
   const category = VALID_CATEGORIES.has(rawCategory) ? rawCategory : 'other';
 
-  const amountCents = parsePositiveInt(body?.amountCents, 'amountCents');
+  const originalCurrency = String(body?.originalCurrency || baseCurrency)
+    .trim()
+    .toUpperCase()
+    .slice(0, 8);
+  if (!CURRENCY_RE.test(originalCurrency)) {
+    throw httpError(400, 'Currency code must be 2–8 alphanumeric characters');
+  }
+
+  const originalAmountCents = parsePositiveInt(
+    body?.originalAmountCents !== undefined && body?.originalAmountCents !== ''
+      ? body.originalAmountCents
+      : body?.amountCents,
+    'amount'
+  );
+
+  let exchangeRate = 1.0;
+  let amountCents = originalAmountCents;
+  const saveAsTripRate = parseBoolean(body?.saveAsTripRate);
+
+  if (originalCurrency !== baseCurrency) {
+    const rawRate = body?.exchangeRate;
+    if (rawRate !== undefined && rawRate !== null && String(rawRate).trim() !== '') {
+      const parsed = Number(rawRate);
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        throw httpError(400, `Exchange rate for ${originalCurrency} must be a positive number`);
+      }
+      exchangeRate = parsed;
+    } else {
+      const saved = db
+        .prepare('SELECT rate_to_base FROM trip_exchange_rates WHERE trip_id = ? AND currency = ?')
+        .get(tripId, originalCurrency);
+      if (!saved) {
+        throw httpError(
+          400,
+          `No fixed exchange rate configured for ${originalCurrency}. Set a fixed rate for ${originalCurrency} first or provide an exchange rate.`
+        );
+      }
+      exchangeRate = Number(saved.rate_to_base);
+    }
+
+    try {
+      amountCents = convertToBaseCents(originalAmountCents, exchangeRate);
+    } catch (err) {
+      if (err instanceof AccountingError) throw httpError(err.status, err.message);
+      throw err;
+    }
+  }
+
   const spentAt = parseTimestamp(body?.spentAt);
   const paidFromPool = parseBoolean(body?.paidFromPool);
   let paidByMemberId = null;
@@ -104,6 +163,10 @@ function normalizeExpensePayload(db, tripId, body) {
     title,
     category,
     amountCents,
+    originalCurrency,
+    originalAmountCents,
+    exchangeRate,
+    saveAsTripRate: originalCurrency !== baseCurrency && saveAsTripRate,
     spentAt,
     paidFromPool: paidFromPool ? 1 : 0,
     paidByMemberId,
@@ -111,6 +174,17 @@ function normalizeExpensePayload(db, tripId, body) {
     notes,
     computedSplits,
   };
+}
+
+function upsertTripRate(db, tripId, currency, rateToBase, userId) {
+  db.prepare(
+    `INSERT INTO trip_exchange_rates (trip_id, currency, rate_to_base, updated_by, updated_at)
+     VALUES (?, ?, ?, ?, datetime('now'))
+     ON CONFLICT(trip_id, currency) DO UPDATE SET
+       rate_to_base = excluded.rate_to_base,
+       updated_by = excluded.updated_by,
+       updated_at = datetime('now')`
+  ).run(tripId, currency, rateToBase, userId);
 }
 
 export function createExpensesRouter({ db, config, uploader }) {
@@ -149,7 +223,8 @@ export function createExpensesRouter({ db, config, uploader }) {
         (e) =>
           e.title.toLowerCase().includes(search) ||
           (e.notes || '').toLowerCase().includes(search) ||
-          e.category.toLowerCase().includes(search)
+          e.category.toLowerCase().includes(search) ||
+          (e.original_currency || '').toLowerCase().includes(search)
       );
     }
 
@@ -168,7 +243,9 @@ export function createExpensesRouter({ db, config, uploader }) {
     }
 
     res.json({
-      expenses: expenses.map((e) => formatExpense(e, splitsByExpense.get(e.id) || [], memberMap)),
+      expenses: expenses.map((e) =>
+        formatExpense(e, splitsByExpense.get(e.id) || [], memberMap, req.trip.currency)
+      ),
     });
   });
 
@@ -178,25 +255,39 @@ export function createExpensesRouter({ db, config, uploader }) {
     uploader.single('receipt'),
     asyncHandler(async (req, res) => {
       const tripId = req.trip.id;
-      const payload = normalizeExpensePayload(db, tripId, req.body);
+      const payload = normalizeExpensePayload(db, req.trip, req.body);
       const savedReceipt = req.file ? validateAndSaveReceipt(req.file, config.uploadDir) : null;
 
       let expenseId;
       try {
         expenseId = withTransaction(db, () => {
+          if (payload.saveAsTripRate) {
+            upsertTripRate(
+              db,
+              tripId,
+              payload.originalCurrency,
+              payload.exchangeRate,
+              req.user.id
+            );
+          }
+
           const info = db
             .prepare(
               `INSERT INTO expenses (
-                 trip_id, title, category, amount_cents, spent_at,
-                 paid_from_pool, paid_by_member_id, split_type, notes,
+                 trip_id, title, category, amount_cents,
+                 original_currency, original_amount_cents, exchange_rate,
+                 spent_at, paid_from_pool, paid_by_member_id, split_type, notes,
                  receipt_filename, receipt_mime, created_by
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
             )
             .run(
               tripId,
               payload.title,
               payload.category,
               payload.amountCents,
+              payload.originalCurrency,
+              payload.originalAmountCents,
+              payload.exchangeRate,
               payload.spentAt,
               payload.paidFromPool,
               payload.paidByMemberId,
@@ -231,7 +322,7 @@ export function createExpensesRouter({ db, config, uploader }) {
         .prepare('SELECT * FROM expense_splits WHERE expense_id = ? ORDER BY member_id ASC')
         .all(expenseId);
 
-      res.status(201).json({ expense: formatExpense(row, splits, memberMap) });
+      res.status(201).json({ expense: formatExpense(row, splits, memberMap, req.trip.currency) });
     })
   );
 
@@ -249,7 +340,7 @@ export function createExpensesRouter({ db, config, uploader }) {
         throw httpError(404, 'Expense not found');
       }
 
-      const payload = normalizeExpensePayload(db, tripId, req.body);
+      const payload = normalizeExpensePayload(db, req.trip, req.body);
       const removeReceipt = parseBoolean(req.body?.removeReceipt);
       const newReceipt = req.file ? validateAndSaveReceipt(req.file, config.uploadDir) : null;
 
@@ -269,16 +360,30 @@ export function createExpensesRouter({ db, config, uploader }) {
 
       try {
         withTransaction(db, () => {
+          if (payload.saveAsTripRate) {
+            upsertTripRate(
+              db,
+              tripId,
+              payload.originalCurrency,
+              payload.exchangeRate,
+              req.user.id
+            );
+          }
+
           db.prepare(
             `UPDATE expenses
-             SET title = ?, category = ?, amount_cents = ?, spent_at = ?,
-                 paid_from_pool = ?, paid_by_member_id = ?, split_type = ?, notes = ?,
+             SET title = ?, category = ?, amount_cents = ?,
+                 original_currency = ?, original_amount_cents = ?, exchange_rate = ?,
+                 spent_at = ?, paid_from_pool = ?, paid_by_member_id = ?, split_type = ?, notes = ?,
                  receipt_filename = ?, receipt_mime = ?, updated_at = datetime('now')
              WHERE id = ? AND trip_id = ?`
           ).run(
             payload.title,
             payload.category,
             payload.amountCents,
+            payload.originalCurrency,
+            payload.originalAmountCents,
+            payload.exchangeRate,
             payload.spentAt,
             payload.paidFromPool,
             payload.paidByMemberId,
@@ -317,7 +422,7 @@ export function createExpensesRouter({ db, config, uploader }) {
         .prepare('SELECT * FROM expense_splits WHERE expense_id = ? ORDER BY member_id ASC')
         .all(expenseId);
 
-      res.json({ expense: formatExpense(row, splits, memberMap) });
+      res.json({ expense: formatExpense(row, splits, memberMap, req.trip.currency) });
     })
   );
 

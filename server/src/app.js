@@ -42,11 +42,18 @@ export function createApp(overrides = {}) {
     res.json({ ok: true, status: 'healthy' });
   });
 
-  const { adminRouter, directoryRouter } = createAdminRouter({ db });
+  const { adminRouter, directoryRouter } = createAdminRouter({
+    db,
+    config,
+    transportFactory: overrides.transportFactory,
+  });
   app.use('/api/auth', createAuthRouter({ db, config, loginRateLimiter }));
   app.use('/api/admin', adminRouter);
   app.use('/api/users', directoryRouter);
-  app.use('/api/trips', createTripsRouter({ db, config }));
+  app.use(
+    '/api/trips',
+    createTripsRouter({ db, config, transportFactory: overrides.transportFactory })
+  );
   app.use('/api/trips/:tripId/expenses', createExpensesRouter({ db, config, uploader }));
   app.use('/api/trips/:tripId/pool', createPoolRouter({ db, config, uploader }));
   app.use('/api/trips/:tripId', createBalancesRouter({ db }));

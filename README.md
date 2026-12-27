@@ -4,14 +4,15 @@ A mobile-friendly, self-hosted group travel expense and shared pool tracker insp
 
 ## Features
 
-- **Group Travel Expense Tracking**: Log what each expense was for, category, amount, exact **date & time**, notes, who paid (a member or the **Shared Pool**), and how it splits (**Equal**, **Exact amounts**, or **Weighted shares**).
+- **Group Travel Expense Tracking**: Log what each expense was for, choose from **12 visual receipt category icons** (Food, Drinks, Transport, Flight, Stay, Activities, Tickets, Groceries, Shopping, Fuel, Health, Other), record amount, exact **date & time**, notes, payer (member or **Shared Pool**), and **Equal / Exact / Shares** splits with integer-cent math.
+- **Per-Expense Currencies & Fixed Exchange Rates**: Record expenses in any currency (20+ travel currencies) while automatically converting totals and splits into the trip's main currency. Define agreed fixed exchange rates per trip (`1 JPY = 0.0300 MYR`, etc.) and optionally recalculate existing expenses when updating a rate.
 - **Shared Money Pool**: Record cash deposits into and refunds from the trip's shared pool, monitor remaining pool balance in real time, and track each member's net contribution.
-- **Receipt Photo Attachments**: Upload JPEG, PNG, GIF, or WebP photos from your phone's camera or gallery (automatically downscaled on-device for fast mobile uploads), preview full-screen in a lightbox, and download originals.
-- **Member Roles & Access Levels**: Every member login is required to sign in. Assign per-trip **Write** (add/edit expenses, pool records, settlements, members) or **Read Only** (view ledger, balances, receipts, and export CSV) permissions. Also supports **Guest** participants who don't need a login account.
+- **Instant Camera & Gallery Receipt Uploads**: Tap **Take Photo** (`capture="environment"`) for instant mobile camera capture or **Gallery / File** to pick an existing photo, with live thumbnail preview, client-side downscaling, magic-byte validation, `/data/uploads/` persistence, and full-screen lightbox viewing.
+- **Member Roles, Email Invitations & Admin SMTP**: Every member login is required to sign in. Assign per-trip **Write** or **Read Only** permissions (plus optional unlinked **Guest** participants). Admins can configure **SMTP server settings** (credentials encrypted at rest with AES-256-GCM) under **Admin → SMTP Email**, store member email addresses, send 7-day web app invitation emails (`/?invite=<token>`), or copy invite links directly.
 - **First-Run Web Setup**: No hardcoded passwords or required secret env vars — on first visit, the web app prompts you directly to set the administrator username and password.
 - **Balances & Settlement Engine**: Deterministic integer-cent math with a minimal transfer plan covering both **Member → Member** settlements and **Shared Pool → Member** refunds (or top-ups if overdrawn).
-- **CSV Export**: Download a spreadsheet-safe UTF-8 CSV ledger for any trip (available to both read-only and write members).
-- **Zero Native Addons**: Built with Node.js 22's built-in `node:sqlite` and `node:crypto` (`scrypt` + opaque hashed sessions) for fast, reliable `linux/arm64` and `linux/amd64` Docker builds.
+- **CSV Export**: Download a spreadsheet-safe UTF-8 CSV ledger including original currency, original amount, exchange rate, and converted trip currency amount.
+- **Zero Native Addons**: Built with Node.js 22's built-in `node:sqlite`, `node:crypto` (`scrypt` + AES-256-GCM + opaque hashed sessions), and pure-JS `nodemailer` for fast, reliable `linux/arm64` and `linux/amd64` Docker builds.
 
 ---
 
@@ -74,8 +75,8 @@ volumes:
 
 1. Visit `http://<host>:4000` after starting the container.
 2. You are greeted with the **Set up administrator account** screen. Enter your username (default `admin`), display name, and password (min 8 characters).
-3. Once signed in, click **Users** in the top navigation to create accounts for friends/family with default **Write** or **Read Only** access.
-4. Create a trip and add registered users (overriding their trip-level access to **Write** or **Read Only** as needed) or add **Guest** participants who don't need a login.
+3. Once signed in, click **Admin** in the top navigation to configure **SMTP Email** settings (optional) and create/invite member accounts with default **Write** or **Read Only** access.
+4. Create a trip and add registered users (overriding their trip-level access to **Write** or **Read Only** as needed), invite new users directly by email, or add **Guest** participants who don't need a login.
 
 ---
 
@@ -83,10 +84,11 @@ volumes:
 
 All application data lives inside the single `/data` volume:
 
-- `/data/tripexpense.db` — SQLite database (users, sessions, trips, expenses, splits, pool history, settlements)
+- `/data/tripexpense.db` — SQLite database (users, sessions, trips, fixed exchange rates, expenses, splits, pool history, settlements, SMTP settings, invitations)
 - `/data/uploads/` — Uploaded receipt photos
+- `/data/.app_secret` — Auto-generated encryption key for SMTP credentials (unless `APP_SECRET` env var is set)
 
-Back up the `tripexpense_data` Docker volume to preserve your complete expense history and receipts.
+Back up the `tripexpense_data` Docker volume to preserve your complete expense history, receipts, and encrypted SMTP settings.
 
 ---
 
@@ -95,7 +97,8 @@ Back up the `tripexpense_data` Docker volume to preserve your complete expense h
 | Variable | Default | Description |
 | --- | --- | --- |
 | `PORT` | `4000` | Port the HTTP server listens on inside the container |
-| `DATA_DIR` | `/data` | Directory holding `tripexpense.db` and `uploads/` |
+| `DATA_DIR` | `/data` | Directory holding `tripexpense.db`, `uploads/`, and `.app_secret` |
+| `APP_SECRET` | auto-generated | Optional secret used to encrypt SMTP passwords at rest (otherwise stored in `${DATA_DIR}/.app_secret`) |
 | `COOKIE_SECURE` | `auto` | `auto` uses `Secure` cookies only over HTTPS (works on plain HTTP LAN `http://<ip>:4000` AND HTTPS reverse proxies). Set `true` or `false` to override |
 | `SESSION_TTL_DAYS` | `30` | Login session duration in days |
 | `TZ` | system | Container timezone (e.g., `Asia/Kuala_Lumpur`) |

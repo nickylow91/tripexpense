@@ -1,8 +1,28 @@
 import express from 'express';
 import { withTransaction } from '../db.js';
 import { requireAuth, requireTripAccess } from '../middleware/auth.js';
+import {
+  AccountingError,
+  computeSplits,
+  convertToBaseCents,
+  rescaleExactSplits,
+} from '../services/accounting.js';
+import {
+  formatUser,
+  generateUnusablePasswordHash,
+  hashPassword,
+} from '../services/auth.js';
+import {
+  createUserInvitation,
+  isValidEmail,
+  resolveAppBaseUrl,
+  sendInvitationEmail,
+} from '../services/mailer.js';
 import { deleteReceiptFile } from '../services/uploads.js';
 import { asyncHandler, httpError, parsePositiveInt, sanitizeCsvCell } from '../utils/http.js';
+
+const CURRENCY_RE = /^[A-Z0-9]{2,8}$/;
+const USERNAME_RE = /^[a-zA-Z0-9._-]{2,32}$/;
 
 function formatMember(row) {
   return {
@@ -11,9 +31,29 @@ function formatMember(row) {
     userId: row.user_id,
     username: row.username || null,
     displayName: row.display_name,
+    email: row.user_email || row.email || '',
     accessLevel: row.access_level,
     createdAt: row.created_at,
   };
+}
+
+function formatRate(row) {
+  return {
+    id: row.id,
+    tripId: row.trip_id,
+    currency: row.currency,
+    rateToBase: Number(row.rate_to_base),
+    note: row.note || '',
+    updatedBy: row.updated_by,
+    updatedAt: row.updated_at,
+  };
+}
+
+function getTripRates(db, tripId) {
+  return db
+    .prepare('SELECT * FROM trip_exchange_rates WHERE trip_id = ? ORDER BY currency ASC')
+    .all(tripId)
+    .map(formatRate);
 }
 
 function getTripSummary(db, tripId) {
@@ -54,7 +94,7 @@ function getTripSummary(db, tripId) {
   };
 }
 
-export function createTripsRouter({ db, config }) {
+export function createTripsRouter({ db, config, transportFactory }) {
   const router = express.Router();
 
   router.use(requireAuth);
@@ -114,7 +154,7 @@ export function createTripsRouter({ db, config }) {
       if (!name || name.length > 80) {
         throw httpError(400, 'Trip name is required (max 80 characters)');
       }
-      if (!/^[A-Z0-9]{2,8}$/.test(currency)) {
+      if (!CURRENCY_RE.test(currency)) {
         throw httpError(400, 'Currency code must be 2–8 alphanumeric characters (e.g., MYR, USD, JPY)');
       }
 
@@ -128,9 +168,9 @@ export function createTripsRouter({ db, config }) {
 
         // Add creator as write member
         db.prepare(
-          `INSERT INTO trip_members (trip_id, user_id, display_name, access_level)
-           VALUES (?, ?, ?, 'write')`
-        ).run(tripId, req.user.id, req.user.displayName);
+          `INSERT INTO trip_members (trip_id, user_id, display_name, email, access_level)
+           VALUES (?, ?, ?, ?, 'write')`
+        ).run(tripId, req.user.id, req.user.displayName, req.user.email || '');
 
         for (const item of initialMembers) {
           const accessLevel = item?.accessLevel === 'write' ? 'write' : 'read';
@@ -138,7 +178,7 @@ export function createTripsRouter({ db, config }) {
             const uid = Number(item.userId);
             if (!Number.isInteger(uid) || uid <= 0 || uid === req.user.id) continue;
             const userRow = db
-              .prepare('SELECT id, display_name FROM users WHERE id = ? AND is_active = 1')
+              .prepare('SELECT id, display_name, email FROM users WHERE id = ? AND is_active = 1')
               .get(uid);
             if (!userRow) continue;
             const exists = db
@@ -146,14 +186,21 @@ export function createTripsRouter({ db, config }) {
               .get(tripId, uid);
             if (exists) continue;
             db.prepare(
-              `INSERT INTO trip_members (trip_id, user_id, display_name, access_level)
-               VALUES (?, ?, ?, ?)`
-            ).run(tripId, userRow.id, item.displayName?.trim() || userRow.display_name, accessLevel);
+              `INSERT INTO trip_members (trip_id, user_id, display_name, email, access_level)
+               VALUES (?, ?, ?, ?, ?)`
+            ).run(
+              tripId,
+              userRow.id,
+              item.displayName?.trim() || userRow.display_name,
+              userRow.email || '',
+              accessLevel
+            );
           } else if (item?.displayName && String(item.displayName).trim()) {
+            const guestEmail = String(item.email || '').trim().slice(0, 254);
             db.prepare(
-              `INSERT INTO trip_members (trip_id, user_id, display_name, access_level)
-               VALUES (?, NULL, ?, 'read')`
-            ).run(tripId, String(item.displayName).trim().slice(0, 64));
+              `INSERT INTO trip_members (trip_id, user_id, display_name, email, access_level)
+               VALUES (?, NULL, ?, ?, 'read')`
+            ).run(tripId, String(item.displayName).trim().slice(0, 64), guestEmail);
           }
         }
 
@@ -163,7 +210,7 @@ export function createTripsRouter({ db, config }) {
       const trip = db.prepare('SELECT * FROM trips WHERE id = ?').get(createdTripId);
       const members = db
         .prepare(
-          `SELECT tm.*, u.username
+          `SELECT tm.*, u.username, u.email AS user_email
            FROM trip_members tm
            LEFT JOIN users u ON u.id = tm.user_id
            WHERE tm.trip_id = ?
@@ -185,6 +232,7 @@ export function createTripsRouter({ db, config }) {
           summary: getTripSummary(db, trip.id),
         },
         members,
+        exchangeRates: [],
       });
     })
   );
@@ -193,7 +241,7 @@ export function createTripsRouter({ db, config }) {
     const trip = req.trip;
     const members = db
       .prepare(
-        `SELECT tm.*, u.username
+        `SELECT tm.*, u.username, u.email AS user_email
          FROM trip_members tm
          LEFT JOIN users u ON u.id = tm.user_id
          WHERE tm.trip_id = ?
@@ -216,6 +264,7 @@ export function createTripsRouter({ db, config }) {
         summary: getTripSummary(db, trip.id),
       },
       members,
+      exchangeRates: getTripRates(db, trip.id),
     });
   });
 
@@ -238,15 +287,23 @@ export function createTripsRouter({ db, config }) {
       if (!name || name.length > 80) {
         throw httpError(400, 'Trip name is required (max 80 characters)');
       }
-      if (!/^[A-Z0-9]{2,8}$/.test(currency)) {
+      if (!CURRENCY_RE.test(currency)) {
         throw httpError(400, 'Currency code must be 2–8 alphanumeric characters');
       }
 
-      db.prepare(
-        `UPDATE trips
-         SET name = ?, description = ?, currency = ?, updated_at = datetime('now')
-         WHERE id = ?`
-      ).run(name, description, currency, trip.id);
+      withTransaction(db, () => {
+        db.prepare(
+          `UPDATE trips
+           SET name = ?, description = ?, currency = ?, updated_at = datetime('now')
+           WHERE id = ?`
+        ).run(name, description, currency, trip.id);
+        if (currency !== trip.currency) {
+          db.prepare('DELETE FROM trip_exchange_rates WHERE trip_id = ? AND currency = ?').run(
+            trip.id,
+            currency
+          );
+        }
+      });
 
       const updated = db.prepare('SELECT * FROM trips WHERE id = ?').get(trip.id);
       res.json({
@@ -262,6 +319,7 @@ export function createTripsRouter({ db, config }) {
           myMemberId: req.tripMember?.id ?? null,
           summary: getTripSummary(db, updated.id),
         },
+        exchangeRates: getTripRates(db, updated.id),
       });
     })
   );
@@ -275,7 +333,6 @@ export function createTripsRouter({ db, config }) {
         throw httpError(403, 'Only an admin or the trip creator can delete this trip');
       }
 
-      // Collect receipt files before deletion
       const expenseFiles = db
         .prepare(
           'SELECT receipt_filename FROM expenses WHERE trip_id = ? AND receipt_filename IS NOT NULL'
@@ -289,7 +346,6 @@ export function createTripsRouter({ db, config }) {
         .all(trip.id)
         .map((r) => r.receipt_filename);
 
-      // Delete child rows in explicit FK-safe order to satisfy ON DELETE RESTRICT constraints
       withTransaction(db, () => {
         db.prepare(
           'DELETE FROM expense_splits WHERE expense_id IN (SELECT id FROM expenses WHERE trip_id = ?)'
@@ -297,6 +353,7 @@ export function createTripsRouter({ db, config }) {
         db.prepare('DELETE FROM expenses WHERE trip_id = ?').run(trip.id);
         db.prepare('DELETE FROM pool_transactions WHERE trip_id = ?').run(trip.id);
         db.prepare('DELETE FROM settlements WHERE trip_id = ?').run(trip.id);
+        db.prepare('DELETE FROM trip_exchange_rates WHERE trip_id = ?').run(trip.id);
         db.prepare('DELETE FROM trip_members WHERE trip_id = ?').run(trip.id);
         db.prepare('DELETE FROM trips WHERE id = ?').run(trip.id);
       });
@@ -309,11 +366,144 @@ export function createTripsRouter({ db, config }) {
     })
   );
 
+  // Fixed Exchange Rates routes
+  router.get('/:tripId/rates', requireTripAccess(db, 'read'), (req, res) => {
+    res.json({
+      baseCurrency: req.trip.currency,
+      rates: getTripRates(db, req.trip.id),
+    });
+  });
+
+  router.put(
+    '/:tripId/rates/:currency',
+    requireTripAccess(db, 'write'),
+    asyncHandler(async (req, res) => {
+      const trip = req.trip;
+      const currency = String(req.params.currency || '')
+        .trim()
+        .toUpperCase()
+        .slice(0, 8);
+      if (!CURRENCY_RE.test(currency)) {
+        throw httpError(400, 'Currency code must be 2–8 alphanumeric characters');
+      }
+      if (currency === trip.currency) {
+        throw httpError(
+          400,
+          `${currency} is already the main currency of this trip (rate is always 1)`
+        );
+      }
+
+      const rateToBase = Number(req.body?.rateToBase);
+      if (!Number.isFinite(rateToBase) || rateToBase <= 0) {
+        throw httpError(400, 'Exchange rate must be a positive number');
+      }
+      const note = String(req.body?.note || '').trim().slice(0, 200);
+      const recalculateExisting = Boolean(req.body?.recalculateExisting);
+
+      let recalculatedCount = 0;
+
+      withTransaction(db, () => {
+        db.prepare(
+          `INSERT INTO trip_exchange_rates (trip_id, currency, rate_to_base, note, updated_by, updated_at)
+           VALUES (?, ?, ?, ?, ?, datetime('now'))
+           ON CONFLICT(trip_id, currency) DO UPDATE SET
+             rate_to_base = excluded.rate_to_base,
+             note = excluded.note,
+             updated_by = excluded.updated_by,
+             updated_at = datetime('now')`
+        ).run(trip.id, currency, rateToBase, note, req.user.id);
+
+        if (recalculateExisting) {
+          const matching = db
+            .prepare(
+              'SELECT * FROM expenses WHERE trip_id = ? AND original_currency = ?'
+            )
+            .all(trip.id, currency);
+
+          const updateExp = db.prepare(
+            `UPDATE expenses
+             SET amount_cents = ?, exchange_rate = ?, updated_at = datetime('now')
+             WHERE id = ?`
+          );
+          const deleteSplits = db.prepare('DELETE FROM expense_splits WHERE expense_id = ?');
+          const insertSplit = db.prepare(
+            `INSERT INTO expense_splits (expense_id, member_id, amount_cents, share_weight)
+             VALUES (?, ?, ?, ?)`
+          );
+
+          for (const exp of matching) {
+            const origCents = Number(exp.original_amount_cents ?? exp.amount_cents);
+            let nextBaseCents;
+            try {
+              nextBaseCents = convertToBaseCents(origCents, rateToBase);
+            } catch (err) {
+              if (err instanceof AccountingError) throw httpError(err.status, err.message);
+              throw err;
+            }
+            const existingSplits = db
+              .prepare('SELECT * FROM expense_splits WHERE expense_id = ? ORDER BY member_id ASC')
+              .all(exp.id);
+
+            let newSplits;
+            if (exp.split_type === 'equal') {
+              newSplits = computeSplits({
+                amountCents: nextBaseCents,
+                splitType: 'equal',
+                splits: existingSplits.map((s) => ({ memberId: s.member_id })),
+              });
+            } else if (exp.split_type === 'shares') {
+              newSplits = computeSplits({
+                amountCents: nextBaseCents,
+                splitType: 'shares',
+                splits: existingSplits.map((s) => ({
+                  memberId: s.member_id,
+                  shareWeight: s.share_weight,
+                })),
+              });
+            } else {
+              newSplits = rescaleExactSplits(existingSplits, nextBaseCents);
+            }
+
+            updateExp.run(nextBaseCents, rateToBase, exp.id);
+            deleteSplits.run(exp.id);
+            for (const s of newSplits) {
+              insertSplit.run(exp.id, s.memberId, s.amountCents, s.shareWeight);
+            }
+            recalculatedCount += 1;
+          }
+        }
+
+        db.prepare("UPDATE trips SET updated_at = datetime('now') WHERE id = ?").run(trip.id);
+      });
+
+      const saved = db
+        .prepare('SELECT * FROM trip_exchange_rates WHERE trip_id = ? AND currency = ?')
+        .get(trip.id, currency);
+      res.json({ rate: formatRate(saved), recalculatedCount });
+    })
+  );
+
+  router.delete(
+    '/:tripId/rates/:currency',
+    requireTripAccess(db, 'write'),
+    asyncHandler(async (req, res) => {
+      const currency = String(req.params.currency || '')
+        .trim()
+        .toUpperCase()
+        .slice(0, 8);
+      db.prepare('DELETE FROM trip_exchange_rates WHERE trip_id = ? AND currency = ?').run(
+        req.trip.id,
+        currency
+      );
+      res.json({ ok: true });
+    })
+  );
+
   // Members routes
   router.get('/:tripId/members', requireTripAccess(db, 'read'), (req, res) => {
     const members = db
       .prepare(
-        `SELECT tm.*, u.username
+        `SELECT tm.*, u.username, u.email AS user_email
          FROM trip_members tm
          LEFT JOIN users u ON u.id = tm.user_id
          WHERE tm.trip_id = ?
@@ -330,13 +520,128 @@ export function createTripsRouter({ db, config }) {
     asyncHandler(async (req, res) => {
       const tripId = req.trip.id;
       const accessLevel = req.body?.accessLevel === 'write' ? 'write' : 'read';
+      const createAccount = Boolean(req.body?.createAccount);
+
+      // Admin shortcut: create a new user account, attach to this trip, and optionally send invite email
+      if (createAccount) {
+        if (req.user.role !== 'admin') {
+          throw httpError(403, 'Only admins can create and invite new user accounts');
+        }
+        const username = String(req.body?.username || '').trim();
+        const displayName = String(req.body?.displayName || '').trim();
+        const email = String(req.body?.email || '').trim().slice(0, 254);
+        const rawPassword = String(req.body?.password || '');
+        const sendInvite = req.body?.sendInvite !== false;
+
+        if (!USERNAME_RE.test(username)) {
+          throw httpError(
+            400,
+            'Username must be 2–32 characters using letters, numbers, dots, underscores, or hyphens'
+          );
+        }
+        if (!displayName || displayName.length > 64) {
+          throw httpError(400, 'Display name is required (max 64 characters)');
+        }
+        if (email && !isValidEmail(email)) {
+          throw httpError(400, 'Please enter a valid email address');
+        }
+        if (sendInvite && !email) {
+          throw httpError(400, 'Email address is required to send an invitation email');
+        }
+        if (rawPassword && rawPassword.length < 8) {
+          throw httpError(400, 'Password must be at least 8 characters');
+        }
+        const existingUser = db.prepare('SELECT id FROM users WHERE username = ?').get(username);
+        if (existingUser) {
+          throw httpError(409, 'A user with that username already exists');
+        }
+
+        const passwordHash = rawPassword
+          ? hashPassword(rawPassword)
+          : generateUnusablePasswordHash();
+
+        const { userRow, memberRow } = withTransaction(db, () => {
+          const uInfo = db
+            .prepare(
+              `INSERT INTO users (username, display_name, email, password_hash, role, default_access, is_active)
+               VALUES (?, ?, ?, ?, 'user', ?, 1)`
+            )
+            .run(username, displayName, email, passwordHash, accessLevel);
+          const uid = Number(uInfo.lastInsertRowid);
+          const mInfo = db
+            .prepare(
+              `INSERT INTO trip_members (trip_id, user_id, display_name, email, access_level)
+               VALUES (?, ?, ?, ?, ?)`
+            )
+            .run(tripId, uid, displayName, email, accessLevel);
+          db.prepare("UPDATE trips SET updated_at = datetime('now') WHERE id = ?").run(tripId);
+          return {
+            userRow: db.prepare('SELECT * FROM users WHERE id = ?').get(uid),
+            memberRow: db
+              .prepare(
+                `SELECT tm.*, u.username, u.email AS user_email
+                 FROM trip_members tm
+                 LEFT JOIN users u ON u.id = tm.user_id
+                 WHERE tm.id = ?`
+              )
+              .get(Number(mInfo.lastInsertRowid)),
+          };
+        });
+
+        const formattedUser = formatUser(userRow);
+        let inviteUrl = null;
+        let inviteSent = false;
+        let inviteError = null;
+
+        if (!rawPassword || sendInvite) {
+          const { token } = createUserInvitation(db, {
+            userId: userRow.id,
+            tripId,
+            email,
+            invitedBy: req.user.id,
+          });
+          inviteUrl = `${resolveAppBaseUrl(db, req)}/?invite=${encodeURIComponent(token)}`;
+          if (sendInvite && email) {
+            try {
+              const sent = await sendInvitationEmail({
+                db,
+                dataDir: config.dataDir,
+                transportFactory,
+                req,
+                user: formattedUser,
+                tripName: req.trip.name,
+                accessLevel,
+                inviterName: req.user.displayName,
+                token,
+              });
+              inviteUrl = sent.inviteUrl;
+              inviteSent = true;
+            } catch (err) {
+              inviteError = err.message;
+            }
+          }
+        }
+
+        return res.status(201).json({
+          member: formatMember(memberRow),
+          user: formattedUser,
+          inviteUrl,
+          inviteSent,
+          inviteError,
+        });
+      }
+
       let userId = null;
       let displayName = String(req.body?.displayName || '').trim();
+      let email = String(req.body?.email || '').trim().slice(0, 254);
+      if (email && !isValidEmail(email)) {
+        throw httpError(400, 'Please enter a valid email address');
+      }
 
       if (req.body?.userId !== undefined && req.body?.userId !== null && req.body?.userId !== '') {
         userId = parsePositiveInt(req.body.userId, 'userId');
         const userRow = db
-          .prepare('SELECT id, display_name FROM users WHERE id = ? AND is_active = 1')
+          .prepare('SELECT id, display_name, email FROM users WHERE id = ? AND is_active = 1')
           .get(userId);
         if (!userRow) {
           throw httpError(404, 'Selected user account not found');
@@ -350,6 +655,9 @@ export function createTripsRouter({ db, config }) {
         if (!displayName) {
           displayName = userRow.display_name;
         }
+        if (!email) {
+          email = userRow.email || '';
+        }
       }
 
       if (!displayName || displayName.length > 64) {
@@ -358,23 +666,23 @@ export function createTripsRouter({ db, config }) {
 
       const info = db
         .prepare(
-          `INSERT INTO trip_members (trip_id, user_id, display_name, access_level)
-           VALUES (?, ?, ?, ?)`
+          `INSERT INTO trip_members (trip_id, user_id, display_name, email, access_level)
+           VALUES (?, ?, ?, ?, ?)`
         )
-        .run(tripId, userId, displayName, userId ? accessLevel : 'read');
+        .run(tripId, userId, displayName, email, userId ? accessLevel : 'read');
 
       db.prepare("UPDATE trips SET updated_at = datetime('now') WHERE id = ?").run(tripId);
 
       const row = db
         .prepare(
-          `SELECT tm.*, u.username
+          `SELECT tm.*, u.username, u.email AS user_email
            FROM trip_members tm
            LEFT JOIN users u ON u.id = tm.user_id
            WHERE tm.id = ?`
         )
         .get(Number(info.lastInsertRowid));
 
-      res.status(201).json({ member: formatMember(row) });
+      return res.status(201).json({ member: formatMember(row) });
     })
   );
 
@@ -417,6 +725,14 @@ export function createTripsRouter({ db, config }) {
         throw httpError(400, 'Member display name is required (max 64 characters)');
       }
 
+      const nextEmail =
+        req.body?.email !== undefined
+          ? String(req.body.email).trim().slice(0, 254)
+          : existing.email || '';
+      if (nextEmail && !isValidEmail(nextEmail)) {
+        throw httpError(400, 'Please enter a valid email address');
+      }
+
       let nextAccess = existing.access_level;
       if (req.body?.accessLevel !== undefined) {
         nextAccess = req.body.accessLevel === 'write' ? 'write' : 'read';
@@ -427,13 +743,13 @@ export function createTripsRouter({ db, config }) {
 
       db.prepare(
         `UPDATE trip_members
-         SET display_name = ?, user_id = ?, access_level = ?
+         SET display_name = ?, email = ?, user_id = ?, access_level = ?
          WHERE id = ? AND trip_id = ?`
-      ).run(nextName, nextUserId, nextAccess, memberId, tripId);
+      ).run(nextName, nextEmail, nextUserId, nextAccess, memberId, tripId);
 
       const row = db
         .prepare(
-          `SELECT tm.*, u.username
+          `SELECT tm.*, u.username, u.email AS user_email
            FROM trip_members tm
            LEFT JOIN users u ON u.id = tm.user_id
            WHERE tm.id = ?`
@@ -516,7 +832,20 @@ export function createTripsRouter({ db, config }) {
       .all(trip.id);
 
     const lines = [
-      ['Type', 'DateTime', 'Title/Note', 'Category', 'Paid By / From', 'To / Split Details', 'Currency', 'Amount', 'Has Receipt']
+      [
+        'Type',
+        'DateTime',
+        'Title/Note',
+        'Category',
+        'Paid By / From',
+        'To / Split Details',
+        'Original Currency',
+        'Original Amount',
+        'Exchange Rate',
+        'Trip Currency',
+        'Amount',
+        'Has Receipt',
+      ]
         .map(sanitizeCsvCell)
         .join(','),
     ];
@@ -526,6 +855,8 @@ export function createTripsRouter({ db, config }) {
       const splitList = (splitsByExpense.get(e.id) || [])
         .map((s) => `${memberById.get(s.member_id) || 'Member'}: ${(s.amount_cents / 100).toFixed(2)}`)
         .join('; ');
+      const origCur = e.original_currency || trip.currency;
+      const origAmt = e.original_amount_cents ?? e.amount_cents;
       lines.push(
         [
           'Expense',
@@ -534,6 +865,9 @@ export function createTripsRouter({ db, config }) {
           e.category,
           payer,
           splitList,
+          origCur,
+          (origAmt / 100).toFixed(2),
+          Number(e.exchange_rate ?? 1),
           trip.currency,
           (e.amount_cents / 100).toFixed(2),
           e.receipt_filename ? 'Yes' : 'No',
@@ -555,6 +889,9 @@ export function createTripsRouter({ db, config }) {
           p.type === 'deposit' ? 'Shared Pool' : memberName,
           trip.currency,
           (p.amount_cents / 100).toFixed(2),
+          1,
+          trip.currency,
+          (p.amount_cents / 100).toFixed(2),
           p.receipt_filename ? 'Yes' : 'No',
         ]
           .map(sanitizeCsvCell)
@@ -571,6 +908,9 @@ export function createTripsRouter({ db, config }) {
           'settlement',
           memberById.get(st.from_member_id) || 'Unknown',
           memberById.get(st.to_member_id) || 'Unknown',
+          trip.currency,
+          (st.amount_cents / 100).toFixed(2),
+          1,
           trip.currency,
           (st.amount_cents / 100).toFixed(2),
           'No',

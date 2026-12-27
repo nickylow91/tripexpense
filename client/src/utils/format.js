@@ -13,18 +13,38 @@ export const CURRENCY_OPTIONS = [
   'VND',
   'CNY',
   'HKD',
+  'CHF',
+  'CAD',
+  'NZD',
+  'PHP',
+  'INR',
+  'AED',
 ];
 
 export const CATEGORY_OPTIONS = [
-  { value: 'food', label: 'Food & Drink' },
+  { value: 'food', label: 'Food' },
+  { value: 'drinks', label: 'Drinks' },
   { value: 'transport', label: 'Transport' },
+  { value: 'flight', label: 'Flight' },
   { value: 'accommodation', label: 'Stay' },
   { value: 'activities', label: 'Activities' },
   { value: 'tickets', label: 'Tickets' },
   { value: 'groceries', label: 'Groceries' },
   { value: 'shopping', label: 'Shopping' },
+  { value: 'fuel', label: 'Fuel' },
+  { value: 'health', label: 'Health' },
   { value: 'other', label: 'Other' },
 ];
+
+export function getCategoryLabel(value) {
+  return CATEGORY_OPTIONS.find((c) => c.value === value)?.label || 'Other';
+}
+
+export function formatRate(rate) {
+  const num = Number(rate);
+  if (!Number.isFinite(num)) return '';
+  return num.toFixed(6).replace(/\.?0+$/, '');
+}
 
 export function formatMoney(cents, currency = 'MYR', { showSign = false } = {}) {
   const num = Number(cents || 0) / 100;

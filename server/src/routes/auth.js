@@ -6,10 +6,12 @@ import {
   createSession,
   formatUser,
   hashPassword,
+  revokeAllUserSessions,
   revokeOtherUserSessions,
   revokeSession,
   verifyPassword,
 } from '../services/auth.js';
+import { hashInviteToken } from '../services/mailer.js';
 import { asyncHandler, httpError } from '../utils/http.js';
 
 const USERNAME_RE = /^[a-zA-Z0-9._-]{2,32}$/;
@@ -33,6 +35,35 @@ function clearSessionCookie(res, req, config) {
   });
 }
 
+function lookupInvitation(db, rawToken) {
+  const token = String(rawToken || '').trim();
+  if (!token || token.length < 16) {
+    throw httpError(404, 'Invitation link is invalid');
+  }
+  const tokenHash = hashInviteToken(token);
+  const row = db
+    .prepare(
+      `SELECT i.*, u.username, u.display_name, u.email AS user_email, u.is_active,
+              t.name AS trip_name
+       FROM user_invitations i
+       JOIN users u ON u.id = i.user_id
+       LEFT JOIN trips t ON t.id = i.trip_id
+       WHERE i.token_hash = ?`
+    )
+    .get(tokenHash);
+
+  if (!row || !row.is_active) {
+    throw httpError(404, 'Invitation link is invalid or account is disabled');
+  }
+  if (row.used_at) {
+    throw httpError(410, 'This invitation link has already been used');
+  }
+  if (new Date(row.expires_at).getTime() <= Date.now()) {
+    throw httpError(410, 'This invitation link has expired');
+  }
+  return row;
+}
+
 export function createAuthRouter({ db, config, loginRateLimiter }) {
   const router = express.Router();
 
@@ -44,6 +75,7 @@ export function createAuthRouter({ db, config, loginRateLimiter }) {
           id: req.user.id,
           username: req.user.username,
           displayName: req.user.displayName,
+          email: req.user.email || '',
           role: req.user.role,
           defaultAccess: req.user.defaultAccess,
           isActive: req.user.isActive,
@@ -110,6 +142,56 @@ export function createAuthRouter({ db, config, loginRateLimiter }) {
       if (!userRow || !userRow.is_active || !verifyPassword(password, userRow.password_hash)) {
         throw httpError(401, 'Invalid username or password');
       }
+
+      const session = createSession(db, userRow.id, config.sessionTtlDays);
+      setSessionCookie(res, req, config, session.token, session.expiresAt);
+      res.json({ user: formatUser(userRow) });
+    })
+  );
+
+  router.get(
+    '/invite/:token',
+    asyncHandler(async (req, res) => {
+      const inv = lookupInvitation(db, req.params.token);
+      res.json({
+        invitation: {
+          username: inv.username,
+          displayName: inv.display_name,
+          email: inv.email || inv.user_email || '',
+          tripName: inv.trip_name || null,
+          expiresAt: inv.expires_at,
+        },
+      });
+    })
+  );
+
+  router.post(
+    '/invite/:token/accept',
+    asyncHandler(async (req, res) => {
+      const password = String(req.body?.password || '');
+      if (password.length < 8) {
+        throw httpError(400, 'Password must be at least 8 characters');
+      }
+      const passwordHash = hashPassword(password);
+
+      const userRow = withTransaction(db, () => {
+        const inv = lookupInvitation(db, req.params.token);
+        const nextDisplayName =
+          req.body?.displayName !== undefined && String(req.body.displayName).trim()
+            ? String(req.body.displayName).trim().slice(0, 64)
+            : inv.display_name;
+
+        db.prepare('UPDATE users SET password_hash = ?, display_name = ? WHERE id = ?').run(
+          passwordHash,
+          nextDisplayName,
+          inv.user_id
+        );
+        db.prepare(
+          "UPDATE user_invitations SET used_at = datetime('now') WHERE user_id = ? AND used_at IS NULL"
+        ).run(inv.user_id);
+        revokeAllUserSessions(db, inv.user_id);
+        return db.prepare('SELECT * FROM users WHERE id = ?').get(inv.user_id);
+      });
 
       const session = createSession(db, userRow.id, config.sessionTtlDays);
       setSessionCookie(res, req, config, session.token, session.expiresAt);

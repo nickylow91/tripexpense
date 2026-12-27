@@ -2,17 +2,19 @@ import { useMemo, useState } from 'react';
 import { apiFetch } from '../api.js';
 import {
   CATEGORY_OPTIONS,
+  CURRENCY_OPTIONS,
   centsToInput,
   formatDateHeading,
   formatDateTime,
   formatMoney,
+  formatRate,
   formatTime,
+  getCategoryLabel,
   getLocalDateKey,
   parseAmountToCents,
   parseNonNegativeToCents,
   toLocalDateTimeInput,
 } from '../utils/format.js';
-import { compressReceiptImage } from '../utils/imageCompress.js';
 import {
   CameraIcon,
   CategoryIcon,
@@ -23,10 +25,12 @@ import {
   TrashIcon,
 } from './Icons.jsx';
 import { ModalSheet } from './ModalSheet.jsx';
+import { ReceiptPicker } from './ReceiptPicker.jsx';
 
 export function ExpensesTab({
   trip,
   members,
+  exchangeRates = [],
   expenses,
   canWrite,
   onReload,
@@ -53,7 +57,7 @@ export function ExpensesTab({
         return false;
       }
       if (q) {
-        const hay = `${e.title} ${e.notes || ''} ${e.category} ${e.paidByName}`.toLowerCase();
+        const hay = `${e.title} ${e.notes || ''} ${e.category} ${e.paidByName} ${e.originalCurrency || ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -110,7 +114,7 @@ export function ExpensesTab({
             id="expense-search-input"
             type="search"
             className="input"
-            placeholder="Search expenses, notes…"
+            placeholder="Search expenses, currency, notes…"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
@@ -157,7 +161,7 @@ export function ExpensesTab({
           <p>
             {expenses.length === 0
               ? canWrite
-                ? 'Tap + to add your first trip expense and attach a receipt photo.'
+                ? 'Tap + to add your first trip expense and snap a receipt photo.'
                 : 'Expenses added by editors will appear here.'
               : 'Try adjusting your search or filter selections.'}
           </p>
@@ -172,43 +176,52 @@ export function ExpensesTab({
           <div key={g.key} className="date-group">
             <h3 className="date-group-label">{g.label}</h3>
             <div className="list-card">
-              {g.items.map((exp) => (
-                <button
-                  key={exp.id}
-                  id={`expense-row-${exp.id}`}
-                  type="button"
-                  className="list-row"
-                  onClick={() => setSelectedExpense(exp)}
-                >
-                  <div className={`cat-icon ${exp.paidFromPool ? 'deposit' : ''}`}>
-                    <CategoryIcon category={exp.category} />
-                  </div>
-                  <div className="row-main">
-                    <div className="row-title">{exp.title}</div>
-                    <div className="row-sub">
-                      <span>
-                        Paid by{' '}
-                        <strong style={{ color: exp.paidFromPool ? 'var(--pool)' : 'var(--ink)' }}>
-                          {exp.paidByName}
-                        </strong>
-                      </span>
-                      <span>
-                        Split {exp.splits.length}{' '}
-                        {exp.splits.length === 1 ? 'person' : 'people'}
-                      </span>
-                      {exp.receiptUrl && (
-                        <span className="badge badge-neutral" title="Receipt attached">
-                          <CameraIcon size={11} /> Receipt
-                        </span>
-                      )}
+              {g.items.map((exp) => {
+                const isForeign =
+                  exp.originalCurrency && exp.originalCurrency !== trip.currency;
+                return (
+                  <button
+                    key={exp.id}
+                    id={`expense-row-${exp.id}`}
+                    type="button"
+                    className="list-row"
+                    onClick={() => setSelectedExpense(exp)}
+                  >
+                    <div className={`cat-icon cat-${exp.category || 'other'}`}>
+                      <CategoryIcon category={exp.category} />
                     </div>
-                  </div>
-                  <div className="row-right">
-                    <div className="amount">{formatMoney(exp.amountCents, trip.currency)}</div>
-                    <div className="row-time">{formatTime(exp.spentAt)}</div>
-                  </div>
-                </button>
-              ))}
+                    <div className="row-main">
+                      <div className="row-title">{exp.title}</div>
+                      <div className="row-sub">
+                        <span>
+                          Paid by{' '}
+                          <strong style={{ color: exp.paidFromPool ? 'var(--pool)' : 'var(--ink)' }}>
+                            {exp.paidByName}
+                          </strong>
+                        </span>
+                        <span>
+                          Split {exp.splits.length}{' '}
+                          {exp.splits.length === 1 ? 'person' : 'people'}
+                        </span>
+                        {exp.receiptUrl && (
+                          <span className="badge badge-neutral" title="Receipt attached">
+                            <CameraIcon size={11} /> Receipt
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="row-right">
+                      <div className="amount">{formatMoney(exp.amountCents, trip.currency)}</div>
+                      {isForeign && (
+                        <div className="orig-amount-sub">
+                          {formatMoney(exp.originalAmountCents, exp.originalCurrency)}
+                        </div>
+                      )}
+                      <div className="row-time">{formatTime(exp.spentAt)}</div>
+                    </div>
+                  </button>
+                );
+              })}
             </div>
           </div>
         ))
@@ -232,12 +245,32 @@ export function ExpensesTab({
           onClose={() => setSelectedExpense(null)}
           id="expense-detail-modal"
         >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 14 }}>
+            <div className={`cat-icon cat-${selectedExpense.category || 'other'}`} style={{ width: 36, height: 36 }}>
+              <CategoryIcon category={selectedExpense.category} size={18} />
+            </div>
+            <span className="badge badge-neutral">{getCategoryLabel(selectedExpense.category)}</span>
+            {selectedExpense.paidFromPool && (
+              <span className="badge badge-pool">Paid from Shared Pool</span>
+            )}
+          </div>
+
           <div className="detail-grid">
             <div className="detail-box">
-              <div className="mini-stat-label">Amount</div>
+              <div className="mini-stat-label">Amount ({trip.currency})</div>
               <div className="mini-stat-value amount">
                 {formatMoney(selectedExpense.amountCents, trip.currency)}
               </div>
+              {selectedExpense.originalCurrency &&
+                selectedExpense.originalCurrency !== trip.currency && (
+                  <div style={{ fontSize: '0.78rem', color: 'var(--primary)', marginTop: 3 }}>
+                    {formatMoney(
+                      selectedExpense.originalAmountCents,
+                      selectedExpense.originalCurrency
+                    )}{' '}
+                    @ {formatRate(selectedExpense.exchangeRate)}
+                  </div>
+                )}
             </div>
             <div className="detail-box">
               <div className="mini-stat-label">Paid By</div>
@@ -272,7 +305,7 @@ export function ExpensesTab({
           )}
 
           <div className="field" style={{ marginBottom: 14 }}>
-            <span className="field-label">Split breakdown</span>
+            <span className="field-label">Split breakdown ({trip.currency})</span>
             <div className="list-card" style={{ boxShadow: 'none' }}>
               {selectedExpense.splits.map((s) => (
                 <div key={s.memberId} className="list-row" style={{ padding: '10px 13px' }}>
@@ -341,6 +374,7 @@ export function ExpensesTab({
         <ExpenseFormModal
           trip={trip}
           members={members}
+          exchangeRates={exchangeRates}
           expense={editingExpense}
           onClose={() => {
             setShowAdd(false);
@@ -359,11 +393,35 @@ export function ExpensesTab({
   );
 }
 
-function ExpenseFormModal({ trip, members, expense, onClose, onSaved }) {
+function ExpenseFormModal({ trip, members, exchangeRates = [], expense, onClose, onSaved }) {
   const isEdit = Boolean(expense);
+  const rateMap = useMemo(() => {
+    const m = new Map();
+    for (const r of exchangeRates) m.set(r.currency, r.rateToBase);
+    return m;
+  }, [exchangeRates]);
+
+  const currencyChoices = useMemo(() => {
+    const fixed = exchangeRates.map((r) => r.currency);
+    const others = CURRENCY_OPTIONS.filter((c) => c !== trip.currency && !rateMap.has(c));
+    return { base: trip.currency, fixed, others };
+  }, [trip.currency, exchangeRates, rateMap]);
+
   const [title, setTitle] = useState(expense?.title || '');
   const [category, setCategory] = useState(expense?.category || 'food');
-  const [amountStr, setAmountStr] = useState(expense ? centsToInput(expense.amountCents) : '');
+  const [originalCurrency, setOriginalCurrency] = useState(
+    expense?.originalCurrency || trip.currency
+  );
+  const [amountStr, setAmountStr] = useState(
+    expense ? centsToInput(expense.originalAmountCents ?? expense.amountCents) : ''
+  );
+  const [exchangeRateStr, setExchangeRateStr] = useState(() => {
+    if (expense && expense.originalCurrency && expense.originalCurrency !== trip.currency) {
+      return formatRate(expense.exchangeRate);
+    }
+    return '';
+  });
+  const [saveAsTripRate, setSaveAsTripRate] = useState(false);
   const [spentAtLocal, setSpentAtLocal] = useState(toLocalDateTimeInput(expense?.spentAt));
   const [paidBy, setPaidBy] = useState(() => {
     if (expense) return expense.paidFromPool ? 'pool' : String(expense.paidByMemberId);
@@ -398,7 +456,35 @@ function ExpenseFormModal({ trip, members, expense, onClose, onSaved }) {
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
 
-  const amountCents = parseAmountToCents(amountStr) || 0;
+  const isForeign = originalCurrency !== trip.currency;
+  const savedFixedRate = rateMap.get(originalCurrency);
+  const parsedRate = isForeign ? Number(exchangeRateStr) : 1;
+  const effectiveRate =
+    isForeign && Number.isFinite(parsedRate) && parsedRate > 0 ? parsedRate : 0;
+
+  const originalAmountCents = parseAmountToCents(amountStr) || 0;
+  const amountCents = isForeign
+    ? effectiveRate > 0 && originalAmountCents > 0
+      ? Math.round(originalAmountCents * effectiveRate)
+      : 0
+    : originalAmountCents;
+
+  function handleCurrencyChange(nextCur) {
+    setOriginalCurrency(nextCur);
+    if (nextCur === trip.currency) {
+      setExchangeRateStr('');
+      setSaveAsTripRate(false);
+    } else {
+      const fixed = rateMap.get(nextCur);
+      if (fixed) {
+        setExchangeRateStr(formatRate(fixed));
+        setSaveAsTripRate(false);
+      } else {
+        setExchangeRateStr('');
+        setSaveAsTripRate(true);
+      }
+    }
+  }
 
   const previewByMember = useMemo(() => {
     const out = {};
@@ -450,19 +536,19 @@ function ExpenseFormModal({ trip, members, expense, onClose, onSaved }) {
     );
   }
 
-  async function handleFileChange(e) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const processed = await compressReceiptImage(file);
-    setReceiptFile(processed);
-    setRemoveReceipt(false);
-  }
-
   async function handleSubmit(e) {
     e.preventDefault();
     setError('');
-    if (!amountCents || amountCents <= 0) {
+    if (!originalAmountCents || originalAmountCents <= 0) {
       setError('Please enter a valid positive amount.');
+      return;
+    }
+    if (isForeign && (!effectiveRate || effectiveRate <= 0)) {
+      setError(`Please enter a positive exchange rate for ${originalCurrency} to ${trip.currency}.`);
+      return;
+    }
+    if (amountCents <= 0) {
+      setError('Converted trip amount must be at least 0.01.');
       return;
     }
     if (selectedIds.length === 0) {
@@ -510,8 +596,16 @@ function ExpenseFormModal({ trip, members, expense, onClose, onSaved }) {
     const formData = new FormData();
     formData.set('title', title.trim());
     formData.set('category', category);
-    formData.set('amountCents', String(amountCents));
-    formData.set('spentAt', spentAtLocal ? new Date(spentAtLocal).toISOString() : new Date().toISOString());
+    formData.set('originalCurrency', originalCurrency);
+    formData.set('originalAmountCents', String(originalAmountCents));
+    if (isForeign) {
+      formData.set('exchangeRate', String(effectiveRate));
+      if (saveAsTripRate) formData.set('saveAsTripRate', 'true');
+    }
+    formData.set(
+      'spentAt',
+      spentAtLocal ? new Date(spentAtLocal).toISOString() : new Date().toISOString()
+    );
     formData.set('paidFromPool', paidFromPool ? 'true' : 'false');
     if (!paidFromPool) formData.set('paidByMemberId', paidBy);
     formData.set('splitType', splitType);
@@ -560,9 +654,59 @@ function ExpenseFormModal({ trip, members, expense, onClose, onSaved }) {
           />
         </div>
 
-        <div className="input-row two-col">
-          <div className="field">
-            <label htmlFor="exp-amount">Amount ({trip.currency})</label>
+        <div className="field">
+          <span className="field-label">Category</span>
+          <div className="category-grid" role="radiogroup" aria-label="Receipt category">
+            {CATEGORY_OPTIONS.map((c) => {
+              const active = category === c.value;
+              return (
+                <button
+                  key={c.value}
+                  id={`exp-cat-${c.value}`}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  className={`category-chip ${active ? 'active' : ''}`}
+                  onClick={() => setCategory(c.value)}
+                >
+                  <span className={`category-chip-icon cat-icon cat-${c.value}`}>
+                    <CategoryIcon category={c.value} size={16} />
+                  </span>
+                  <span>{c.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="field">
+          <label htmlFor="exp-amount">Currency &amp; amount</label>
+          <div className="amount-currency-row">
+            <select
+              id="exp-currency"
+              className="select"
+              aria-label="Expense currency"
+              value={originalCurrency}
+              onChange={(e) => handleCurrencyChange(e.target.value)}
+            >
+              <option value={currencyChoices.base}>{currencyChoices.base}</option>
+              {currencyChoices.fixed.length > 0 && (
+                <optgroup label="Trip Fixed Rates">
+                  {currencyChoices.fixed.map((c) => (
+                    <option key={c} value={c}>
+                      {c} ★
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              <optgroup label="Other Currencies">
+                {currencyChoices.others.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </optgroup>
+            </select>
             <input
               id="exp-amount"
               className="input amount"
@@ -574,22 +718,64 @@ function ExpenseFormModal({ trip, members, expense, onClose, onSaved }) {
               onChange={(e) => setAmountStr(e.target.value)}
             />
           </div>
-          <div className="field">
-            <label htmlFor="exp-category">Category</label>
-            <select
-              id="exp-category"
-              className="select"
-              value={category}
-              onChange={(e) => setCategory(e.target.value)}
-            >
-              {CATEGORY_OPTIONS.map((c) => (
-                <option key={c.value} value={c.value}>
-                  {c.label}
-                </option>
-              ))}
-            </select>
-          </div>
         </div>
+
+        {isForeign && (
+          <div className="conversion-box" id="exp-conversion-box">
+            <div className="field">
+              <label htmlFor="exp-exchange-rate">
+                Exchange rate (1 {originalCurrency} = ? {trip.currency})
+              </label>
+              <input
+                id="exp-exchange-rate"
+                className="input mono"
+                type="number"
+                step="any"
+                min="0.000001"
+                placeholder={savedFixedRate ? formatRate(savedFixedRate) : 'e.g., 0.0300'}
+                required
+                value={exchangeRateStr}
+                onChange={(e) => setExchangeRateStr(e.target.value)}
+              />
+              {effectiveRate > 0 && effectiveRate < 0.2 && (
+                <span className="field-hint">
+                  100 {originalCurrency} = {formatRate(effectiveRate * 100)} {trip.currency}
+                </span>
+              )}
+            </div>
+
+            <div className="conversion-summary">
+              <span>
+                {savedFixedRate && Number(savedFixedRate) === effectiveRate
+                  ? 'Using trip fixed rate'
+                  : 'Converted to trip currency'}
+              </span>
+              <span className="conversion-converted" id="exp-converted-total">
+                = {formatMoney(amountCents, trip.currency)}
+              </span>
+            </div>
+
+            <label
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+                fontSize: '0.84rem',
+                fontWeight: 500,
+                cursor: 'pointer',
+              }}
+            >
+              <input
+                id="exp-save-rate"
+                type="checkbox"
+                checked={saveAsTripRate}
+                onChange={(e) => setSaveAsTripRate(e.target.checked)}
+                style={{ width: 17, height: 17, accentColor: 'var(--primary)' }}
+              />
+              Save as fixed rate for {originalCurrency} on this trip
+            </label>
+          </div>
+        )}
 
         <div className="input-row two-col">
           <div className="field">
@@ -624,7 +810,9 @@ function ExpenseFormModal({ trip, members, expense, onClose, onSaved }) {
         </div>
 
         <div className="field">
-          <span className="field-label">Split between members</span>
+          <span className="field-label">
+            Split between members {isForeign ? `(in ${trip.currency})` : ''}
+          </span>
           <div className="segmented" role="tablist" aria-label="Split mode">
             {['equal', 'exact', 'shares'].map((mode) => (
               <button
@@ -703,45 +891,21 @@ function ExpenseFormModal({ trip, members, expense, onClose, onSaved }) {
           )}
         </div>
 
-        <div className="field">
-          <label htmlFor="exp-receipt">Receipt photo (optional)</label>
-          <div className="receipt-picker">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.86rem', color: 'var(--ink-muted)' }}>
-              <CameraIcon size={18} />
-              <span>
-                {receiptFile
-                  ? receiptFile.name
-                  : expense?.receiptUrl && !removeReceipt
-                  ? 'Current receipt attached'
-                  : 'Attach photo from camera or gallery'}
-              </span>
-            </div>
-            <div style={{ display: 'flex', gap: 8 }}>
-              <label className="btn btn-secondary btn-sm" style={{ cursor: 'pointer' }}>
-                Choose Photo
-                <input
-                  id="exp-receipt"
-                  type="file"
-                  accept="image/*"
-                  style={{ display: 'none' }}
-                  onChange={handleFileChange}
-                />
-              </label>
-              {(receiptFile || (expense?.receiptUrl && !removeReceipt)) && (
-                <button
-                  type="button"
-                  className="btn btn-danger-soft btn-sm"
-                  onClick={() => {
-                    setReceiptFile(null);
-                    setRemoveReceipt(true);
-                  }}
-                >
-                  Remove
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
+        <ReceiptPicker
+          idPrefix="exp-receipt"
+          label="Receipt photo (optional)"
+          file={receiptFile}
+          existingUrl={expense?.receiptUrl || null}
+          removed={removeReceipt}
+          onSelectFile={(f) => {
+            setReceiptFile(f);
+            setRemoveReceipt(false);
+          }}
+          onRemove={() => {
+            setReceiptFile(null);
+            setRemoveReceipt(true);
+          }}
+        />
 
         <div className="field">
           <label htmlFor="exp-notes">Notes (optional)</label>

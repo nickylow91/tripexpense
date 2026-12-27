@@ -7,7 +7,6 @@ import {
   parseAmountToCents,
   toLocalDateTimeInput,
 } from '../utils/format.js';
-import { compressReceiptImage } from '../utils/imageCompress.js';
 import {
   ArrowDownLeftIcon,
   ArrowUpRightIcon,
@@ -16,6 +15,7 @@ import {
   WalletIcon,
 } from './Icons.jsx';
 import { ModalSheet } from './ModalSheet.jsx';
+import { ReceiptPicker } from './ReceiptPicker.jsx';
 
 export function PoolTab({
   trip,
@@ -114,7 +114,7 @@ export function PoolTab({
               <div className="row-sub">
                 <span>In: {formatMoney(ms.depositedCents, trip.currency)}</span>
                 {ms.refundedCents > 0 && (
-                  <span>· Out: {formatMoney(ms.refundedCents, trip.currency)}</span>
+                  <span>Out: {formatMoney(ms.refundedCents, trip.currency)}</span>
                 )}
               </div>
             </div>
@@ -224,12 +224,6 @@ function PoolTxModal({ trip, members, mode, onClose, onSaved }) {
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
 
-  async function handleFileChange(e) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setReceiptFile(await compressReceiptImage(file));
-  }
-
   async function handleSubmit(e) {
     e.preventDefault();
     setError('');
@@ -323,24 +317,15 @@ function PoolTxModal({ trip, members, mode, onClose, onSaved }) {
           />
         </div>
 
-        <div className="field">
-          <label htmlFor="pool-receipt">Transfer screenshot / photo (optional)</label>
-          <div className="receipt-picker">
-            <span style={{ fontSize: '0.85rem', color: 'var(--ink-muted)' }}>
-              {receiptFile ? receiptFile.name : 'Attach proof image'}
-            </span>
-            <label className="btn btn-secondary btn-sm" style={{ cursor: 'pointer' }}>
-              Choose Photo
-              <input
-                id="pool-receipt"
-                type="file"
-                accept="image/*"
-                style={{ display: 'none' }}
-                onChange={handleFileChange}
-              />
-            </label>
-          </div>
-        </div>
+        <ReceiptPicker
+          idPrefix="pool-receipt"
+          label="Transfer screenshot / photo (optional)"
+          file={receiptFile}
+          existingUrl={null}
+          removed={false}
+          onSelectFile={setReceiptFile}
+          onRemove={() => setReceiptFile(null)}
+        />
 
         <div className="sheet-actions">
           <button type="button" className="btn btn-secondary" onClick={onClose}>

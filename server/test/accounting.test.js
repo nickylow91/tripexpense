@@ -4,6 +4,8 @@ import {
   AccountingError,
   calculateTripBalances,
   computeSplits,
+  convertToBaseCents,
+  rescaleExactSplits,
 } from '../src/services/accounting.js';
 
 describe('computeSplits', () => {
@@ -248,5 +250,41 @@ describe('calculateTripBalances', () => {
     for (const m of zeroed.members) {
       assert.equal(m.netBalanceCents, 0);
     }
+  });
+});
+
+describe('convertToBaseCents & rescaleExactSplits', () => {
+  it('converts foreign currencies to trip base cents accurately', () => {
+    // 5000.00 JPY (= 500000 cents) * 0.03 MYR/JPY = 150.00 MYR (15000 cents)
+    assert.equal(convertToBaseCents(500000, 0.03), 15000);
+    // 100.00 USD * 4.455 = 445.50 MYR
+    assert.equal(convertToBaseCents(10000, 4.455), 44550);
+    // Rounding to nearest cent
+    assert.equal(convertToBaseCents(1000, 0.3333), 333);
+
+    assert.throws(() => convertToBaseCents(0, 4.5), AccountingError);
+    assert.throws(() => convertToBaseCents(1000, 0), AccountingError);
+    assert.throws(() => convertToBaseCents(1000, -1.2), AccountingError);
+    assert.throws(() => convertToBaseCents(1, 0.0001), AccountingError);
+  });
+
+  it('rescales exact splits proportionally while keeping zeros at zero', () => {
+    const rescaled = rescaleExactSplits(
+      [
+        { member_id: 1, amount_cents: 1000 },
+        { member_id: 2, amount_cents: 0 },
+        { member_id: 3, amount_cents: 2000 },
+      ],
+      6000
+    );
+    assert.deepEqual(rescaled, [
+      { memberId: 1, amountCents: 2000, shareWeight: 1 },
+      { memberId: 2, amountCents: 0, shareWeight: 1 },
+      { memberId: 3, amountCents: 4000, shareWeight: 1 },
+    ]);
+    assert.equal(
+      rescaled.reduce((s, x) => s + x.amountCents, 0),
+      6000
+    );
   });
 });

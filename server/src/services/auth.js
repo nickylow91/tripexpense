@@ -11,6 +11,10 @@ export function hashPassword(password) {
   return `scrypt$${salt}$${derived}`;
 }
 
+export function generateUnusablePasswordHash() {
+  return hashPassword(crypto.randomBytes(32).toString('hex'));
+}
+
 export function verifyPassword(password, storedHash) {
   if (typeof password !== 'string' || typeof storedHash !== 'string') {
     return false;
@@ -64,7 +68,7 @@ export function getSessionUser(db, rawToken) {
   const nowIso = new Date().toISOString();
   const row = db
     .prepare(
-      `SELECT u.id, u.username, u.display_name, u.role, u.default_access, u.is_active, u.created_at, s.expires_at
+      `SELECT u.id, u.username, u.display_name, u.email, u.role, u.default_access, u.is_active, u.created_at, s.expires_at
        FROM sessions s
        JOIN users u ON u.id = s.user_id
        WHERE s.token_hash = ? AND s.expires_at > ? AND u.is_active = 1`
@@ -78,6 +82,7 @@ export function getSessionUser(db, rawToken) {
     id: row.id,
     username: row.username,
     displayName: row.display_name,
+    email: row.email || '',
     role: row.role,
     defaultAccess: row.default_access,
     isActive: Boolean(row.is_active),
@@ -112,6 +117,7 @@ export function formatUser(row) {
     id: row.id,
     username: row.username,
     displayName: row.display_name,
+    email: row.email || '',
     role: row.role,
     defaultAccess: row.default_access,
     isActive: Boolean(row.is_active),

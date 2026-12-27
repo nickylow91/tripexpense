@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { apiFetch } from './api.js';
+import { AcceptInviteView } from './components/AcceptInviteView.jsx';
 import { AdminUsersView } from './components/AdminUsersView.jsx';
 import { ChangePasswordModal } from './components/ChangePasswordModal.jsx';
 import {
@@ -14,9 +15,28 @@ import { SetupView } from './components/SetupView.jsx';
 import { TripDetailView } from './components/TripDetailView.jsx';
 import { TripsHomeView } from './components/TripsHomeView.jsx';
 
+function readInviteTokenFromUrl() {
+  try {
+    return new URLSearchParams(window.location.search).get('invite') || '';
+  } catch {
+    return '';
+  }
+}
+
+function clearInviteTokenFromUrl() {
+  try {
+    const url = new URL(window.location.href);
+    url.searchParams.delete('invite');
+    window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+  } catch {
+    // ignore history errors
+  }
+}
+
 export default function App() {
   const [booting, setBooting] = useState(true);
   const [needsSetup, setNeedsSetup] = useState(false);
+  const [inviteToken, setInviteToken] = useState(() => readInviteTokenFromUrl());
   const [user, setUser] = useState(null);
   const [view, setView] = useState('trips'); // 'trips' | 'trip' | 'admin'
   const [activeTripId, setActiveTripId] = useState(null);
@@ -88,6 +108,24 @@ export default function App() {
     );
   }
 
+  if (inviteToken && !needsSetup) {
+    return (
+      <AcceptInviteView
+        token={inviteToken}
+        onAccepted={(newUser) => {
+          clearInviteTokenFromUrl();
+          setInviteToken('');
+          setUser(newUser);
+          setView('trips');
+        }}
+        onCancel={() => {
+          clearInviteTokenFromUrl();
+          setInviteToken('');
+        }}
+      />
+    );
+  }
+
   if (needsSetup) {
     return (
       <SetupView
@@ -155,10 +193,10 @@ export default function App() {
                 type="button"
                 className="btn btn-ghost btn-sm"
                 onClick={() => setView('admin')}
-                title="Manage Users"
+                title="Admin: Users & SMTP Email"
               >
                 <ShieldIcon size={17} />
-                <span className="nav-label">Users</span>
+                <span className="nav-label">Admin</span>
               </button>
             )}
             <button
