@@ -1,0 +1,21 @@
+# Portainer Web Editor Stack (ARM64 + AMD64)
+# Paste this directly into Portainer -> Stacks -> Add stack -> Web editor.
+services:
+  tripexpense:
+    image: ghcr.io/nickylow91/tripexpense:latest
+    container_name: tripexpense
+    restart: unless-stopped
+    ports:
+      - "4000:4000"
+    environment:
+      PORT: "4000"
+      DATA_DIR: /data
+      COOKIE_SECURE: "auto"
+      # Set to your local timezone (optional)
+      TZ: "Asia/Kuala_Lumpur"
+      # Set COOKIE_SECURE: "true" only if served strictly over HTTPS via a reverse proxy
+    volumes:
+      - tripexpense_data:/data
+
+volumes:
+  tripexpense_data:

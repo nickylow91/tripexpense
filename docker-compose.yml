@@ -1,0 +1,19 @@
+services:
+  tripexpense:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: tripexpense
+    restart: unless-stopped
+    ports:
+      - "${PORT:-4000}:4000"
+    environment:
+      PORT: "4000"
+      DATA_DIR: /data
+      COOKIE_SECURE: "auto"
+      TZ: "${TZ:-Asia/Kuala_Lumpur}"
+    volumes:
+      - tripexpense_data:/data
+
+volumes:
+  tripexpense_data:
