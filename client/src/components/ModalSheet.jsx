@@ -1,22 +1,38 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { useOverlayBackStack } from '../utils/navigation.js';
 import { CloseIcon } from './Icons.jsx';
+
+let openModalCount = 0;
 
 export function ModalSheet({ title, onClose, children, id }) {
   useOverlayBackStack(onClose);
 
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    openModalCount += 1;
+    if (openModalCount === 1) {
+      document.documentElement.classList.add('modal-open');
+    }
+    return () => {
+      openModalCount = Math.max(0, openModalCount - 1);
+      if (openModalCount === 0) {
+        document.documentElement.classList.remove('modal-open');
+        document.body.style.overflow = '';
+      }
+    };
+  }, []);
+
   useEffect(() => {
     const onKey = (e) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') onCloseRef.current?.();
     };
     window.addEventListener('keydown', onKey);
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
     return () => {
       window.removeEventListener('keydown', onKey);
-      document.body.style.overflow = prevOverflow;
     };
-  }, [onClose]);
+  }, []);
 
   return (
     <div
