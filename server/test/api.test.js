@@ -66,9 +66,6 @@ describe('TripExpense API Integration', () => {
   let davidGuestMemberId;
   let receiptFilename;
 
-  let sentEmails = [];
-  let lastTransportConfig = null;
-
   before(async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tripexpense-test-'));
     uploadDir = path.join(tmpDir, 'uploads');
@@ -76,15 +73,6 @@ describe('TripExpense API Integration', () => {
       dataDir: tmpDir,
       uploadDir,
       cookieSecure: 'false',
-      transportFactory: (cfg) => {
-        lastTransportConfig = cfg;
-        return {
-          async sendMail(message) {
-            sentEmails.push(message);
-            return { messageId: `<mock-${sentEmails.length}@tripexpense.test>` };
-          },
-        };
-      },
     });
     db = created.db;
     server = created.app.listen(0, '127.0.0.1');
@@ -469,63 +457,25 @@ describe('TripExpense API Integration', () => {
     assert.equal((await aliceClient.request('DELETE', `/api/trips/${tripId}/rates/SGD`)).status, 200);
   });
 
-  it('manages encrypted SMTP settings and sends/accepts web app email invitations', async () => {
-    // Non-admin cannot access SMTP settings
-    assert.equal((await aliceClient.request('GET', '/api/admin/smtp')).status, 403);
+  it('removes SMTP endpoints and supports link-only invitations', async () => {
+    // SMTP endpoints must no longer exist
+    assert.equal((await adminClient.request('GET', '/api/admin/smtp')).status, 404);
+    assert.equal((await adminClient.request('PUT', '/api/admin/smtp', { json: {} })).status, 404);
+    assert.equal((await adminClient.request('POST', '/api/admin/smtp/test', { json: {} })).status, 404);
 
-    // Save SMTP config
-    const saveSmtp = await adminClient.request('PUT', '/api/admin/smtp', {
-      json: {
-        enabled: true,
-        host: 'smtp.example.com',
-        port: 587,
-        secure: false,
-        username: 'mailer@example.com',
-        password: 'SuperSecretSmtpPassword',
-        fromName: 'TripExpense Bot',
-        fromEmail: 'noreply@example.com',
-        appBaseUrl: 'https://trips.example.com',
-      },
-    });
-    assert.equal(saveSmtp.status, 200);
-    const smtpPublic = (await saveSmtp.json()).smtp;
-    assert.equal(smtpPublic.enabled, true);
-    assert.equal(smtpPublic.hasPassword, true);
-    assert.equal('password' in smtpPublic, false);
-    assert.equal('password_enc' in smtpPublic, false);
-
-    // Password is encrypted at rest in SQLite
-    const rawRow = db.prepare('SELECT password_enc FROM smtp_settings WHERE id = 1').get();
-    assert.ok(rawRow.password_enc.startsWith('aes256gcm$'));
-    assert.equal(rawRow.password_enc.includes('SuperSecretSmtpPassword'), false);
-
-    // Send test email
-    sentEmails = [];
-    const testMail = await adminClient.request('POST', '/api/admin/smtp/test', {
-      json: { to: 'owner@example.com' },
-    });
-    assert.equal(testMail.status, 200);
-    assert.equal(sentEmails.length, 1);
-    assert.equal(sentEmails[0].to, 'owner@example.com');
-    assert.equal(lastTransportConfig.auth.pass, 'SuperSecretSmtpPassword');
-
-    // Create & invite new member directly into the trip with email
+    // Create & generate invite link directly in the trip without email or SMTP
     const inviteRes = await adminClient.request('POST', `/api/trips/${tripId}/members`, {
       json: {
         createAccount: true,
         username: 'diana',
         displayName: 'Diana Lim',
-        email: 'diana@example.com',
         accessLevel: 'write',
-        sendInvite: true,
+        generateInvite: true,
       },
     });
     assert.equal(inviteRes.status, 201);
     const invData = await inviteRes.json();
-    assert.equal(invData.inviteSent, true);
-    assert.ok(invData.inviteUrl.startsWith('https://trips.example.com/?invite='));
-    assert.equal(sentEmails.length, 2);
-    assert.ok(sentEmails[1].text.includes('Penang Food Trip'));
+    assert.ok(invData.inviteUrl.includes('/?invite='));
 
     const token = new URL(invData.inviteUrl).searchParams.get('invite');
     const dianaClient = new HttpClient(baseUrl);
@@ -548,6 +498,15 @@ describe('TripExpense API Integration', () => {
 
     // Reusing invite token fails with 410 Gone
     assert.equal((await dianaClient.request('GET', `/api/auth/invite/${token}`)).status, 410);
+
+    // Admin can also generate a fresh invite link for an existing user without email
+    const regenRes = await adminClient.request('POST', `/api/admin/users/${acceptBody.user.id}/invite`, {
+      json: {},
+    });
+    assert.equal(regenRes.status, 200);
+    const regenData = await regenRes.json();
+    assert.equal(regenData.ok, true);
+    assert.ok(regenData.inviteUrl.includes('/?invite='));
   });
 
   it('assigns and replaces existing trip guest members when creating new users without losing history', async () => {
@@ -650,8 +609,7 @@ describe('TripExpense API Integration', () => {
       undefined
     );
 
-    // Flow 1: Create user Sam via /api/admin/users replacing Sam Guest + send invite email
-    sentEmails = [];
+    // Flow 1: Create user Sam via /api/admin/users replacing Sam Guest + generate invite link
     const createSamRes = await adminClient.request('POST', '/api/admin/users', {
       json: {
         username: 'sam',
@@ -659,7 +617,7 @@ describe('TripExpense API Integration', () => {
         email: 'sam@example.com',
         role: 'user',
         defaultAccess: 'write',
-        sendInvite: true,
+        generateInvite: true,
         guestAssignments: [{ memberId: samMemberId, accessLevel: 'write' }],
       },
     });
@@ -667,9 +625,7 @@ describe('TripExpense API Integration', () => {
     const samCreated = await createSamRes.json();
     assert.equal(samCreated.assignedTrips.length, 1);
     assert.equal(samCreated.assignedTrips[0].memberId, samMemberId);
-    assert.equal(samCreated.inviteSent, true);
-    assert.equal(sentEmails.length, 1);
-    assert.ok(sentEmails[0].text.includes('Penang Food Trip'));
+    assert.ok(samCreated.inviteUrl.includes('/?invite='));
 
     // Sam Guest is gone from unlinked guests list
     const guestsAfterSam = await (
@@ -705,7 +661,7 @@ describe('TripExpense API Integration', () => {
         displayName: 'Mina Ong',
         email: 'mina@example.com',
         accessLevel: 'read',
-        sendInvite: true,
+        generateInvite: true,
       },
     });
     assert.equal(createMinaRes.status, 201);
@@ -714,8 +670,7 @@ describe('TripExpense API Integration', () => {
     assert.equal(minaCreated.member.id, minaMemberId);
     assert.equal(minaCreated.member.username, 'mina');
     assert.equal(minaCreated.member.accessLevel, 'read');
-    assert.equal(minaCreated.inviteSent, true);
-    assert.equal(sentEmails.length, 2);
+    assert.ok(minaCreated.inviteUrl.includes('/?invite='));
 
     // Member count unchanged and exact historical balances preserved!
     const membersAfter = await (
@@ -739,6 +694,51 @@ describe('TripExpense API Integration', () => {
     assert.equal(minaAfter.netBalanceCents, minaBefore.netBalanceCents);
   });
 
+  it('sets keyPayerMemberId and routes debtors to pay back the key payer', async () => {
+    // Reject non-member key payer
+    assert.equal(
+      (await aliceClient.request('PATCH', `/api/trips/${tripId}`, { json: { keyPayerMemberId: 999999 } })).status,
+      400
+    );
+
+    // Read-only user Bob cannot set key payer
+    assert.equal(
+      (await bobClient.request('PATCH', `/api/trips/${tripId}`, { json: { keyPayerMemberId: aliceMemberId } })).status,
+      403
+    );
+
+    // Set Alice as key payer
+    const patchRes = await aliceClient.request('PATCH', `/api/trips/${tripId}`, {
+      json: { keyPayerMemberId: aliceMemberId },
+    });
+    assert.equal(patchRes.status, 200);
+    assert.equal((await patchRes.json()).trip.keyPayerMemberId, aliceMemberId);
+
+    // Verify balances route debtors to Alice
+    const bal = await (await bobClient.request('GET', `/api/trips/${tripId}/balances`)).json();
+    assert.equal(bal.keyPayerMemberId, aliceMemberId);
+    const debtorSettlements = bal.suggestedTransfers.filter(
+      (t) => t.kind === 'settlement' && t.fromMemberId !== aliceMemberId
+    );
+    assert.ok(debtorSettlements.length > 0);
+    for (const t of debtorSettlements) {
+      assert.equal(t.toMemberId, aliceMemberId);
+    }
+
+    // Clear key payer cleanly
+    const clearRes = await aliceClient.request('PATCH', `/api/trips/${tripId}`, {
+      json: { keyPayerMemberId: null },
+    });
+    assert.equal(clearRes.status, 200);
+    assert.equal((await clearRes.json()).trip.keyPayerMemberId, null);
+
+    // Set key payer to unreferenced David guest, then delete David -> keyPayer clears cleanly
+    const setDavid = await adminClient.request('PATCH', `/api/trips/${tripId}`, {
+      json: { keyPayerMemberId: davidGuestMemberId },
+    });
+    assert.equal(setDavid.status, 200);
+  });
+
   it('prevents deleting referenced members, allows deleting unreferenced guest, and cascades trip delete cleanly', async () => {
     // Alice is referenced by deposit/expenses -> 409
     assert.equal(
@@ -747,12 +747,14 @@ describe('TripExpense API Integration', () => {
       409
     );
 
-    // David guest has zero transactions -> 200
+    // David guest has zero transactions -> 200 (also clears key_payer_member_id)
     assert.equal(
       (await adminClient.request('DELETE', `/api/trips/${tripId}/members/${davidGuestMemberId}`))
         .status,
       200
     );
+    const tripAfterDavid = await (await adminClient.request('GET', `/api/trips/${tripId}`)).json();
+    assert.equal(tripAfterDavid.trip.keyPayerMemberId, null);
 
     // Admin deletes trip -> removes DB rows & receipt file on disk
     assert.equal((await adminClient.request('DELETE', `/api/trips/${tripId}`)).status, 200);

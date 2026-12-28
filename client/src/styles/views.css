@@ -940,3 +940,137 @@ button.list-row:hover {
   border-radius: var(--radius-sm);
   padding: 8px 10px;
 }
+
+.invite-copied-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  padding: 4px 10px;
+  border-radius: var(--radius-full);
+  background: #dff3ea;
+  color: #155c42;
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+
+.invite-share-actions {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 8px;
+}
+
+.invite-social-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+/* Unified timeline filter pills */
+.filter-pills {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+.filter-pill {
+  min-height: 36px;
+  padding: 0 14px;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--ink-muted);
+  font-size: 0.84rem;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.filter-pill.active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #ffffff;
+}
+
+.timeline-pool-row {
+  background: #fbfdfb;
+}
+
+.timeline-pool-row:hover {
+  background: var(--pool-soft);
+}
+
+/* Clickable member balance rows */
+.balance-card-btn {
+  display: block;
+  width: 100%;
+  border: none;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  text-align: left;
+  transition: background-color 120ms ease;
+}
+
+.balance-card-btn:last-child {
+  border-bottom: none;
+}
+
+.balance-card-btn:hover {
+  background: var(--surface-alt);
+}
+
+.balance-chevron {
+  color: var(--ink-faint);
+  display: inline-flex;
+  align-items: center;
+}
+
+/* Key Payer badge & selector card */
+.badge-keypayer {
+  background: #fdf3dc;
+  color: #8f5b06;
+  border: 1px solid #eed79e;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.key-payer-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.key-payer-info {
+  flex: 1;
+  min-width: 210px;
+}
+
+.key-payer-select {
+  width: auto;
+  min-width: 190px;
+  min-height: 40px;
+}
+
+@media (max-width: 560px) {
+  .key-payer-select {
+    width: 100%;
+  }
+}
+
+.member-contrib-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.contrib-list-item {
+  padding: 11px 13px;
+}
+

@@ -43,6 +43,7 @@ export function initDatabase({ dbPath, uploadDir }) {
       name TEXT NOT NULL,
       description TEXT NOT NULL DEFAULT '',
       currency TEXT NOT NULL DEFAULT 'MYR',
+      key_payer_member_id INTEGER REFERENCES trip_members(id) ON DELETE SET NULL,
       created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -130,20 +131,6 @@ export function initDatabase({ dbPath, uploadDir }) {
       CHECK(from_member_id != to_member_id)
     );
 
-    CREATE TABLE IF NOT EXISTS smtp_settings (
-      id INTEGER PRIMARY KEY CHECK(id = 1),
-      enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0, 1)),
-      host TEXT NOT NULL DEFAULT '',
-      port INTEGER NOT NULL DEFAULT 587,
-      secure INTEGER NOT NULL DEFAULT 0 CHECK(secure IN (0, 1)),
-      username TEXT NOT NULL DEFAULT '',
-      password_enc TEXT NOT NULL DEFAULT '',
-      from_name TEXT NOT NULL DEFAULT 'TripExpense',
-      from_email TEXT NOT NULL DEFAULT '',
-      app_base_url TEXT NOT NULL DEFAULT '',
-      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
     CREATE TABLE IF NOT EXISTS user_invitations (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       token_hash TEXT NOT NULL UNIQUE,
@@ -171,6 +158,7 @@ export function initDatabase({ dbPath, uploadDir }) {
   // Safe idempotent migrations for pre-existing databases
   ensureColumn(db, 'users', 'email', "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, 'trip_members', 'email', "TEXT NOT NULL DEFAULT ''");
+  ensureColumn(db, 'trips', 'key_payer_member_id', 'INTEGER REFERENCES trip_members(id) ON DELETE SET NULL');
   ensureColumn(db, 'expenses', 'original_currency', 'TEXT');
   ensureColumn(db, 'expenses', 'original_amount_cents', 'INTEGER');
   ensureColumn(db, 'expenses', 'exchange_rate', 'REAL NOT NULL DEFAULT 1.0');

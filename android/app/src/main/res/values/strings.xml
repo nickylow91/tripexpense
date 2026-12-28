@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">TripExpense</string>
+    <string name="settings_title">Server &amp; Connection Settings</string>
+    <string name="settings_intro">Connect this app to your self-hosted TripExpense Docker server.</string>
+    <string name="server_url_label">Server URL</string>
+    <string name="server_url_hint">https://trip.example.com or http://192.168.1.50:4000</string>
+    <string name="cf_section_title">Cloudflare Access Service Token (Optional)</string>
+    <string name="cf_section_help">If your server is protected by Cloudflare Zero Trust Access, enter your Service Token credentials. They are stored encrypted on this device and sent only to your configured server origin.</string>
+    <string name="cf_client_id_label">CF-Access-Client-Id</string>
+    <string name="cf_client_secret_label">CF-Access-Client-Secret</string>
+    <string name="test_connection">Test Connection</string>
+    <string name="save_and_open">Save &amp; Open App</string>
+    <string name="clear_cookies">Clear Saved Session Cookies</string>
+    <string name="error_title">Unable to reach TripExpense</string>
+    <string name="retry">Retry</string>
+    <string name="open_settings">Connection Settings</string>
+</resources>

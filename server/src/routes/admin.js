@@ -8,19 +8,15 @@ import {
   revokeAllUserSessions,
 } from '../services/auth.js';
 import {
+  buildInviteUrl,
   createUserInvitation,
-  getSmtpSettingsPublic,
   isValidEmail,
-  resolveAppBaseUrl,
-  saveSmtpSettings,
-  sendInvitationEmail,
-  sendSmtpEmail,
-} from '../services/mailer.js';
+} from '../services/invites.js';
 import { asyncHandler, httpError, parsePositiveInt } from '../utils/http.js';
 
 const USERNAME_RE = /^[a-zA-Z0-9._-]{2,32}$/;
 
-export function createAdminRouter({ db, config, transportFactory }) {
+export function createAdminRouter({ db }) {
   const adminRouter = express.Router();
 
   adminRouter.use(requireAdmin);
@@ -78,8 +74,7 @@ export function createAdminRouter({ db, config, transportFactory }) {
       const rawPassword = String(req.body?.password || '');
       const role = req.body?.role === 'admin' ? 'admin' : 'user';
       const defaultAccess = req.body?.defaultAccess === 'read' ? 'read' : 'write';
-      const sendInvite = Boolean(req.body?.sendInvite);
-      const generateInvite = Boolean(req.body?.generateInvite) || sendInvite;
+      const generateInvite = Boolean(req.body?.generateInvite) || !rawPassword;
       const finalDefaultAccess = role === 'admin' ? 'write' : defaultAccess;
 
       // Normalize optional guestAssignments / replaceGuestMemberId shorthand
@@ -126,11 +121,8 @@ export function createAdminRouter({ db, config, transportFactory }) {
       if (email && !isValidEmail(email)) {
         throw httpError(400, 'Please enter a valid email address');
       }
-      if (sendInvite && !email) {
-        throw httpError(400, 'An email address is required to send an invitation email');
-      }
       if (!rawPassword && !generateInvite) {
-        throw httpError(400, 'Password must be at least 8 characters (or enable email invitation)');
+        throw httpError(400, 'Password must be at least 8 characters (or generate an invite link)');
       }
       if (rawPassword && rawPassword.length < 8) {
         throw httpError(400, 'Password must be at least 8 characters');
@@ -203,9 +195,6 @@ export function createAdminRouter({ db, config, transportFactory }) {
       const user = formatUser(created);
 
       let inviteUrl = null;
-      let inviteSent = false;
-      let inviteError = null;
-
       if (generateInvite) {
         const singleTrip = assignedTrips.length === 1 ? assignedTrips[0] : null;
         const { token } = createUserInvitation(db, {
@@ -214,40 +203,13 @@ export function createAdminRouter({ db, config, transportFactory }) {
           email,
           invitedBy: req.user.id,
         });
-        inviteUrl = `${resolveAppBaseUrl(db, req)}/?invite=${encodeURIComponent(token)}`;
-        if (sendInvite && email) {
-          try {
-            const tripNameLabel =
-              assignedTrips.length === 1
-                ? assignedTrips[0].tripName
-                : assignedTrips.length > 1
-                ? assignedTrips.map((t) => t.tripName).join(', ')
-                : null;
-            const sent = await sendInvitationEmail({
-              db,
-              dataDir: config.dataDir,
-              transportFactory,
-              req,
-              user,
-              tripName: tripNameLabel,
-              accessLevel: singleTrip ? singleTrip.accessLevel : null,
-              inviterName: req.user.displayName,
-              token,
-            });
-            inviteUrl = sent.inviteUrl;
-            inviteSent = true;
-          } catch (err) {
-            inviteError = err.message;
-          }
-        }
+        inviteUrl = buildInviteUrl(req, token);
       }
 
       res.status(201).json({
         user: { ...user, hasPendingInvite: Boolean(inviteUrl) },
         assignedTrips,
         inviteUrl,
-        inviteSent,
-        inviteError,
       });
     })
   );
@@ -353,29 +315,20 @@ export function createAdminRouter({ db, config, transportFactory }) {
         throw httpError(404, 'Active user not found');
       }
 
-      const sendEmail = req.body?.sendEmail !== false;
       const rawEmail =
-        req.body?.email !== undefined ? String(req.body.email).trim() : target.email || '';
-      if (sendEmail && !isValidEmail(rawEmail)) {
-        throw httpError(400, 'A valid email address is required to send an invitation email');
+        req.body?.email !== undefined ? String(req.body.email).trim().slice(0, 254) : target.email || '';
+      if (rawEmail && !isValidEmail(rawEmail)) {
+        throw httpError(400, 'Please enter a valid email address');
       }
       if (rawEmail && rawEmail !== target.email) {
         db.prepare('UPDATE users SET email = ? WHERE id = ?').run(rawEmail, userId);
       }
 
       let tripId = null;
-      let tripName = null;
-      let accessLevel = null;
       if (req.body?.tripId) {
         tripId = parsePositiveInt(req.body.tripId, 'tripId');
-        const trip = db.prepare('SELECT id, name FROM trips WHERE id = ?').get(tripId);
-        if (trip) {
-          tripName = trip.name;
-          const m = db
-            .prepare('SELECT access_level FROM trip_members WHERE trip_id = ? AND user_id = ?')
-            .get(tripId, userId);
-          accessLevel = m?.access_level || null;
-        } else {
+        const trip = db.prepare('SELECT id FROM trips WHERE id = ?').get(tripId);
+        if (!trip) {
           tripId = null;
         }
       }
@@ -386,43 +339,13 @@ export function createAdminRouter({ db, config, transportFactory }) {
         email: rawEmail,
         invitedBy: req.user.id,
       });
-      const inviteUrl = `${resolveAppBaseUrl(db, req)}/?invite=${encodeURIComponent(token)}`;
+      const inviteUrl = buildInviteUrl(req, token);
 
-      if (!sendEmail) {
-        return res.json({
-          ok: true,
-          inviteSent: false,
-          inviteUrl,
-          expiresAt,
-        });
-      }
-
-      try {
-        const sent = await sendInvitationEmail({
-          db,
-          dataDir: config.dataDir,
-          transportFactory,
-          req,
-          user: { ...formatUser(target), email: rawEmail },
-          tripName,
-          accessLevel,
-          inviterName: req.user.displayName,
-          token,
-        });
-        return res.json({
-          ok: true,
-          inviteSent: true,
-          inviteUrl: sent.inviteUrl,
-          sentTo: rawEmail,
-          expiresAt,
-        });
-      } catch (err) {
-        return res.status(err.status || 502).json({
-          error: err.message,
-          inviteUrl,
-          expiresAt,
-        });
-      }
+      return res.json({
+        ok: true,
+        inviteUrl,
+        expiresAt,
+      });
     })
   );
 
@@ -447,36 +370,6 @@ export function createAdminRouter({ db, config, transportFactory }) {
       }
       db.prepare('DELETE FROM users WHERE id = ?').run(userId);
       res.json({ ok: true });
-    })
-  );
-
-  // SMTP Settings routes (Admin only)
-  adminRouter.get('/smtp', (_req, res) => {
-    res.json({ smtp: getSmtpSettingsPublic(db) });
-  });
-
-  adminRouter.put(
-    '/smtp',
-    asyncHandler(async (req, res) => {
-      const smtp = saveSmtpSettings(db, config.dataDir, req.body);
-      res.json({ smtp });
-    })
-  );
-
-  adminRouter.post(
-    '/smtp/test',
-    asyncHandler(async (req, res) => {
-      const to = String(req.body?.to || '').trim();
-      const result = await sendSmtpEmail({
-        db,
-        dataDir: config.dataDir,
-        transportFactory,
-        to,
-        subject: 'TripExpense SMTP Test Email',
-        text: `Hi,\n\nThis is a test email from TripExpense confirming that your SMTP server settings are working correctly.\n\nSent by: ${req.user.displayName}`,
-        html: `<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;max-width:480px;margin:0 auto;padding:24px;background:#f7f5f0;color:#1a2226;"><div style="background:#ffffff;border:1px solid #e3ded4;border-radius:14px;padding:24px;"><div style="font-size:18px;font-weight:800;color:#0f4c5c;margin-bottom:10px;">TripExpense</div><p style="margin:0 0 10px;font-size:15px;">Your SMTP server settings are working correctly!</p><p style="margin:0;font-size:13px;color:#5a666c;">Triggered by ${req.user.displayName}</p></div></div>`,
-      });
-      res.json({ ok: true, messageId: result.messageId });
     })
   );
 

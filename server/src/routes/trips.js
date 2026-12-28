@@ -13,11 +13,10 @@ import {
   hashPassword,
 } from '../services/auth.js';
 import {
+  buildInviteUrl,
   createUserInvitation,
   isValidEmail,
-  resolveAppBaseUrl,
-  sendInvitationEmail,
-} from '../services/mailer.js';
+} from '../services/invites.js';
 import { deleteReceiptFile } from '../services/uploads.js';
 import { asyncHandler, httpError, parsePositiveInt, sanitizeCsvCell } from '../utils/http.js';
 
@@ -94,7 +93,7 @@ function getTripSummary(db, tripId) {
   };
 }
 
-export function createTripsRouter({ db, config, transportFactory }) {
+export function createTripsRouter({ db, config }) {
   const router = express.Router();
 
   router.use(requireAuth);
@@ -126,6 +125,7 @@ export function createTripsRouter({ db, config, transportFactory }) {
       name: t.name,
       description: t.description,
       currency: t.currency,
+      keyPayerMemberId: t.key_payer_member_id ?? null,
       createdBy: t.created_by,
       createdAt: t.created_at,
       updatedAt: t.updated_at,
@@ -225,6 +225,7 @@ export function createTripsRouter({ db, config, transportFactory }) {
           name: trip.name,
           description: trip.description,
           currency: trip.currency,
+          keyPayerMemberId: trip.key_payer_member_id ?? null,
           createdBy: trip.created_by,
           createdAt: trip.created_at,
           updatedAt: trip.updated_at,
@@ -256,6 +257,7 @@ export function createTripsRouter({ db, config, transportFactory }) {
         name: trip.name,
         description: trip.description,
         currency: trip.currency,
+        keyPayerMemberId: trip.key_payer_member_id ?? null,
         createdBy: trip.created_by,
         createdAt: trip.created_at,
         updatedAt: trip.updated_at,
@@ -284,6 +286,25 @@ export function createTripsRouter({ db, config, transportFactory }) {
           ? String(req.body.currency).trim().toUpperCase().slice(0, 8)
           : trip.currency;
 
+      let keyPayerMemberId = trip.key_payer_member_id ?? null;
+      if (req.body?.keyPayerMemberId !== undefined) {
+        if (
+          req.body.keyPayerMemberId === null ||
+          req.body.keyPayerMemberId === ''
+        ) {
+          keyPayerMemberId = null;
+        } else {
+          const parsedId = parsePositiveInt(req.body.keyPayerMemberId, 'keyPayerMemberId');
+          const member = db
+            .prepare('SELECT id FROM trip_members WHERE id = ? AND trip_id = ?')
+            .get(parsedId, trip.id);
+          if (!member) {
+            throw httpError(400, 'Selected key payer must be a member of this trip');
+          }
+          keyPayerMemberId = parsedId;
+        }
+      }
+
       if (!name || name.length > 80) {
         throw httpError(400, 'Trip name is required (max 80 characters)');
       }
@@ -294,9 +315,9 @@ export function createTripsRouter({ db, config, transportFactory }) {
       withTransaction(db, () => {
         db.prepare(
           `UPDATE trips
-           SET name = ?, description = ?, currency = ?, updated_at = datetime('now')
+           SET name = ?, description = ?, currency = ?, key_payer_member_id = ?, updated_at = datetime('now')
            WHERE id = ?`
-        ).run(name, description, currency, trip.id);
+        ).run(name, description, currency, keyPayerMemberId, trip.id);
         if (currency !== trip.currency) {
           db.prepare('DELETE FROM trip_exchange_rates WHERE trip_id = ? AND currency = ?').run(
             trip.id,
@@ -312,6 +333,7 @@ export function createTripsRouter({ db, config, transportFactory }) {
           name: updated.name,
           description: updated.description,
           currency: updated.currency,
+          keyPayerMemberId: updated.key_payer_member_id ?? null,
           createdBy: updated.created_by,
           createdAt: updated.created_at,
           updatedAt: updated.updated_at,
@@ -354,6 +376,7 @@ export function createTripsRouter({ db, config, transportFactory }) {
         db.prepare('DELETE FROM pool_transactions WHERE trip_id = ?').run(trip.id);
         db.prepare('DELETE FROM settlements WHERE trip_id = ?').run(trip.id);
         db.prepare('DELETE FROM trip_exchange_rates WHERE trip_id = ?').run(trip.id);
+        db.prepare('UPDATE trips SET key_payer_member_id = NULL WHERE id = ?').run(trip.id);
         db.prepare('DELETE FROM trip_members WHERE trip_id = ?').run(trip.id);
         db.prepare('DELETE FROM trips WHERE id = ?').run(trip.id);
       });
@@ -522,7 +545,7 @@ export function createTripsRouter({ db, config, transportFactory }) {
       const accessLevel = req.body?.accessLevel === 'write' ? 'write' : 'read';
       const createAccount = Boolean(req.body?.createAccount);
 
-      // Admin shortcut: create a new user account, attach to this trip, and optionally send invite email
+      // Admin shortcut: create a new user account, attach to this trip, and optionally generate an invite link
       if (createAccount) {
         if (req.user.role !== 'admin') {
           throw httpError(403, 'Only admins can create and invite new user accounts');
@@ -531,8 +554,7 @@ export function createTripsRouter({ db, config, transportFactory }) {
         const displayName = String(req.body?.displayName || '').trim();
         const email = String(req.body?.email || '').trim().slice(0, 254);
         const rawPassword = String(req.body?.password || '');
-        const sendInvite = req.body?.sendInvite !== false;
-        const generateInvite = Boolean(req.body?.generateInvite) || sendInvite || !rawPassword;
+        const generateInvite = req.body?.generateInvite !== false || !rawPassword;
         const rawReplaceGuestId = req.body?.replaceGuestMemberId;
         const replaceGuestMemberId =
           rawReplaceGuestId !== undefined && rawReplaceGuestId !== null && String(rawReplaceGuestId).trim() !== ''
@@ -550,9 +572,6 @@ export function createTripsRouter({ db, config, transportFactory }) {
         }
         if (email && !isValidEmail(email)) {
           throw httpError(400, 'Please enter a valid email address');
-        }
-        if (sendInvite && !email) {
-          throw httpError(400, 'Email address is required to send an invitation email');
         }
         if (rawPassword && rawPassword.length < 8) {
           throw httpError(400, 'Password must be at least 8 characters');
@@ -621,9 +640,6 @@ export function createTripsRouter({ db, config, transportFactory }) {
 
         const formattedUser = formatUser(userRow);
         let inviteUrl = null;
-        let inviteSent = false;
-        let inviteError = null;
-
         if (generateInvite) {
           const { token } = createUserInvitation(db, {
             userId: userRow.id,
@@ -631,26 +647,7 @@ export function createTripsRouter({ db, config, transportFactory }) {
             email,
             invitedBy: req.user.id,
           });
-          inviteUrl = `${resolveAppBaseUrl(db, req)}/?invite=${encodeURIComponent(token)}`;
-          if (sendInvite && email) {
-            try {
-              const sent = await sendInvitationEmail({
-                db,
-                dataDir: config.dataDir,
-                transportFactory,
-                req,
-                user: formattedUser,
-                tripName: req.trip.name,
-                accessLevel,
-                inviterName: req.user.displayName,
-                token,
-              });
-              inviteUrl = sent.inviteUrl;
-              inviteSent = true;
-            } catch (err) {
-              inviteError = err.message;
-            }
-          }
+          inviteUrl = buildInviteUrl(req, token);
         }
 
         return res.status(201).json({
@@ -658,8 +655,6 @@ export function createTripsRouter({ db, config, transportFactory }) {
           user: formattedUser,
           replacedGuest: Boolean(replaceGuestMemberId),
           inviteUrl,
-          inviteSent,
-          inviteError,
         });
       }
 
@@ -827,6 +822,9 @@ export function createTripsRouter({ db, config, transportFactory }) {
         );
       }
 
+      db.prepare(
+        'UPDATE trips SET key_payer_member_id = NULL WHERE id = ? AND key_payer_member_id = ?'
+      ).run(tripId, memberId);
       db.prepare('DELETE FROM trip_members WHERE id = ? AND trip_id = ?').run(memberId, tripId);
       res.json({ ok: true });
     })

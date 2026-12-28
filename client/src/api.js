@@ -7,8 +7,29 @@ export class ApiError extends Error {
   }
 }
 
+const ALLOWED_BRIDGE_HEADERS = ['CF-Access-Client-Id', 'CF-Access-Client-Secret'];
+
+function readAndroidAccessHeaders() {
+  try {
+    const raw = window?.TripExpenseAndroid?.getAccessHeadersJson?.();
+    if (!raw || typeof raw !== 'string') return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+    const out = {};
+    for (const key of ALLOWED_BRIDGE_HEADERS) {
+      const val = parsed[key];
+      if (typeof val === 'string' && val.trim()) {
+        out[key] = val.trim();
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
 export async function apiFetch(urlPath, { method = 'GET', json, formData } = {}) {
-  const headers = {};
+  const headers = readAndroidAccessHeaders();
   let body;
   if (formData) {
     body = formData;

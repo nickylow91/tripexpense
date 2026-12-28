@@ -11,3 +11,13 @@ data/
 .env.local
 .DS_Store
 Thumbs.db
+
+# Android signing secrets and build artifacts
+*.jks
+*.keystore
+android/local.properties
+android/keystore.properties
+android/.gradle/
+android/build/
+android/app/build/
+

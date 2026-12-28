@@ -16,6 +16,8 @@ import {
   toLocalDateTimeInput,
 } from '../utils/format.js';
 import {
+  ArrowDownLeftIcon,
+  ArrowUpRightIcon,
   CameraIcon,
   CategoryIcon,
   EditIcon,
@@ -32,51 +34,91 @@ export function ExpensesTab({
   members,
   exchangeRates = [],
   expenses,
+  poolTransactions = [],
   canWrite,
   onReload,
   onViewReceipt,
   notify,
 }) {
   const [search, setSearch] = useState('');
+  const [typeFilter, setTypeFilter] = useState('all'); // 'all' | 'expenses' | 'pool'
   const [categoryFilter, setCategoryFilter] = useState('all');
   const [payerFilter, setPayerFilter] = useState('all');
   const [selectedExpense, setSelectedExpense] = useState(null);
+  const [selectedPoolTx, setSelectedPoolTx] = useState(null);
   const [editingExpense, setEditingExpense] = useState(null);
   const [showAdd, setShowAdd] = useState(false);
 
-  const filtered = useMemo(() => {
+  const unified = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return expenses.filter((e) => {
-      if (categoryFilter !== 'all' && e.category !== categoryFilter) return false;
-      if (payerFilter === 'pool' && !e.paidFromPool) return false;
-      if (
-        payerFilter !== 'all' &&
-        payerFilter !== 'pool' &&
-        (e.paidFromPool || String(e.paidByMemberId) !== payerFilter)
-      ) {
-        return false;
+    const entries = [];
+
+    if (typeFilter !== 'pool') {
+      for (const e of expenses) {
+        if (categoryFilter !== 'all' && e.category !== categoryFilter) continue;
+        if (payerFilter === 'pool' && !e.paidFromPool) continue;
+        if (
+          payerFilter !== 'all' &&
+          payerFilter !== 'pool' &&
+          (e.paidFromPool || String(e.paidByMemberId) !== payerFilter)
+        ) {
+          continue;
+        }
+        if (q) {
+          const hay = `${e.title} ${e.notes || ''} ${e.category} ${e.paidByName} ${e.originalCurrency || ''}`.toLowerCase();
+          if (!hay.includes(q)) continue;
+        }
+        entries.push({
+          entryType: 'expense',
+          key: `exp-${e.id}`,
+          timestamp: e.spentAt,
+          sortTs: new Date(e.spentAt).getTime() || 0,
+          id: e.id,
+          data: e,
+        });
       }
-      if (q) {
-        const hay = `${e.title} ${e.notes || ''} ${e.category} ${e.paidByName} ${e.originalCurrency || ''}`.toLowerCase();
-        if (!hay.includes(q)) return false;
+    }
+
+    if (typeFilter !== 'expenses' && categoryFilter === 'all') {
+      for (const tx of poolTransactions) {
+        if (payerFilter === 'pool' && tx.type !== 'refund') continue;
+        if (payerFilter !== 'all' && payerFilter !== 'pool' && String(tx.memberId) !== payerFilter) {
+          continue;
+        }
+        if (q) {
+          const typeLabel = tx.type === 'deposit' ? 'pool deposit' : 'pool refund';
+          const hay = `${typeLabel} ${tx.memberName} ${tx.note || ''}`.toLowerCase();
+          if (!hay.includes(q)) continue;
+        }
+        entries.push({
+          entryType: 'pool',
+          key: `pool-${tx.id}`,
+          timestamp: tx.transactedAt,
+          sortTs: new Date(tx.transactedAt).getTime() || 0,
+          id: tx.id,
+          data: tx,
+        });
       }
-      return true;
-    });
-  }, [expenses, search, categoryFilter, payerFilter]);
+    }
+
+    entries.sort((a, b) => b.sortTs - a.sortTs || b.id - a.id);
+    return entries;
+  }, [expenses, poolTransactions, search, typeFilter, categoryFilter, payerFilter]);
 
   const grouped = useMemo(() => {
     const groups = new Map();
-    for (const exp of filtered) {
-      const key = getLocalDateKey(exp.spentAt);
+    for (const item of unified) {
+      const key = getLocalDateKey(item.timestamp);
       if (!groups.has(key)) {
-        groups.set(key, { key, label: formatDateHeading(exp.spentAt), items: [] });
+        groups.set(key, { key, label: formatDateHeading(item.timestamp), items: [] });
       }
-      groups.get(key).items.push(exp);
+      groups.get(key).items.push(item);
     }
     return Array.from(groups.values());
-  }, [filtered]);
+  }, [unified]);
 
   const summary = trip.summary || {};
+  const hasAnyRecord = expenses.length > 0 || poolTransactions.length > 0;
 
   async function handleDelete(exp) {
     if (!window.confirm(`Delete expense "${exp.title}"?`)) return;
@@ -90,21 +132,55 @@ export function ExpensesTab({
     }
   }
 
+  async function handleDeletePoolTx(tx) {
+    if (!window.confirm(`Delete this ${tx.type} of ${formatMoney(tx.amountCents, trip.currency)}?`)) {
+      return;
+    }
+    try {
+      await apiFetch(`/api/trips/${trip.id}/pool/${tx.id}`, { method: 'DELETE' });
+      setSelectedPoolTx(null);
+      notify('Pool record deleted');
+      onReload();
+    } catch (err) {
+      notify(err.message, true);
+    }
+  }
+
   return (
     <div>
       <div className="summary-hero">
         <div>
           <div className="summary-hero-label">Total Spending</div>
-          <div className="summary-hero-val">
+          <div className="summary-hero-val" id="hero-total-spending">
             {formatMoney(summary.totalExpenseCents || 0, trip.currency)}
           </div>
         </div>
         <div>
           <div className="summary-hero-label">Shared Pool Balance</div>
-          <div className="summary-hero-val">
+          <div className="summary-hero-val" id="hero-pool-balance">
             {formatMoney(summary.poolBalanceCents || 0, trip.currency)}
           </div>
         </div>
+      </div>
+
+      <div className="filter-pills" role="tablist" aria-label="Activity type filter">
+        {[
+          { id: 'all', label: `All (${expenses.length + poolTransactions.length})` },
+          { id: 'expenses', label: `Expenses (${expenses.length})` },
+          { id: 'pool', label: `Deposits (${poolTransactions.length})` },
+        ].map((pill) => (
+          <button
+            key={pill.id}
+            id={`filter-type-${pill.id}`}
+            type="button"
+            role="tab"
+            aria-selected={typeFilter === pill.id}
+            className={`filter-pill ${typeFilter === pill.id ? 'active' : ''}`}
+            onClick={() => setTypeFilter(pill.id)}
+          >
+            {pill.label}
+          </button>
+        ))}
       </div>
 
       <div className="filter-bar">
@@ -114,7 +190,7 @@ export function ExpensesTab({
             id="expense-search-input"
             type="search"
             className="input"
-            placeholder="Search expenses, currency, notes…"
+            placeholder="Search expenses, deposits, notes…"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
@@ -126,6 +202,7 @@ export function ExpensesTab({
             aria-label="Filter by category"
             value={categoryFilter}
             onChange={(e) => setCategoryFilter(e.target.value)}
+            disabled={typeFilter === 'pool'}
           >
             <option value="all">All categories</option>
             {CATEGORY_OPTIONS.map((c) => (
@@ -137,11 +214,11 @@ export function ExpensesTab({
           <select
             id="expense-payer-filter"
             className="select"
-            aria-label="Filter by payer"
+            aria-label="Filter by member or payer"
             value={payerFilter}
             onChange={(e) => setPayerFilter(e.target.value)}
           >
-            <option value="all">Anyone paid</option>
+            <option value="all">Anyone</option>
             <option value="pool">Shared Pool</option>
             {members.map((m) => (
               <option key={m.id} value={String(m.id)}>
@@ -157,15 +234,15 @@ export function ExpensesTab({
           <div className="empty-state-icon">
             <ReceiptIcon size={24} />
           </div>
-          <h3>{expenses.length === 0 ? 'No expenses recorded yet' : 'No matching expenses'}</h3>
+          <h3>{!hasAnyRecord ? 'No expenses or deposits yet' : 'No matching activity'}</h3>
           <p>
-            {expenses.length === 0
+            {!hasAnyRecord
               ? canWrite
                 ? 'Tap + to add your first trip expense and snap a receipt photo.'
-                : 'Expenses added by editors will appear here.'
+                : 'Expenses and pool deposits added by editors will appear here.'
               : 'Try adjusting your search or filter selections.'}
           </p>
-          {canWrite && expenses.length === 0 && (
+          {canWrite && !hasAnyRecord && (
             <button type="button" className="btn btn-primary" onClick={() => setShowAdd(true)}>
               <PlusIcon size={18} /> Add Expense
             </button>
@@ -176,12 +253,54 @@ export function ExpensesTab({
           <div key={g.key} className="date-group">
             <h3 className="date-group-label">{g.label}</h3>
             <div className="list-card">
-              {g.items.map((exp) => {
+              {g.items.map((item) => {
+                if (item.entryType === 'pool') {
+                  const tx = item.data;
+                  const isDeposit = tx.type === 'deposit';
+                  return (
+                    <button
+                      key={item.key}
+                      id={`timeline-pool-row-${tx.id}`}
+                      type="button"
+                      className="list-row timeline-pool-row"
+                      onClick={() => setSelectedPoolTx(tx)}
+                    >
+                      <div className={`cat-icon ${isDeposit ? 'deposit' : 'refund'}`}>
+                        {isDeposit ? <ArrowDownLeftIcon /> : <ArrowUpRightIcon />}
+                      </div>
+                      <div className="row-main">
+                        <div className="row-title row-title-wrap">
+                          {isDeposit ? `${tx.memberName} deposited` : `Refunded to ${tx.memberName}`}
+                        </div>
+                        <div className="row-sub">
+                          <span className={`badge ${isDeposit ? 'badge-pool' : 'badge-amber'}`}>
+                            {isDeposit ? 'Pool Deposit' : 'Pool Refund'}
+                          </span>
+                          {tx.note && <span>{tx.note}</span>}
+                          {tx.receiptUrl && (
+                            <span className="badge badge-neutral" title="Proof attached">
+                              <CameraIcon size={11} /> Proof
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="row-right">
+                        <div className={`amount ${isDeposit ? 'amount-pos' : 'amount-neg'}`}>
+                          {isDeposit ? '+' : '-'}
+                          {formatMoney(tx.amountCents, trip.currency)}
+                        </div>
+                        <div className="row-time">{formatTime(tx.transactedAt)}</div>
+                      </div>
+                    </button>
+                  );
+                }
+
+                const exp = item.data;
                 const isForeign =
                   exp.originalCurrency && exp.originalCurrency !== trip.currency;
                 return (
                   <button
-                    key={exp.id}
+                    key={item.key}
                     id={`expense-row-${exp.id}`}
                     type="button"
                     className="list-row"
@@ -237,6 +356,98 @@ export function ExpensesTab({
         >
           <PlusIcon size={26} />
         </button>
+      )}
+
+      {selectedPoolTx && (
+        <ModalSheet
+          title={selectedPoolTx.type === 'deposit' ? 'Pool Deposit' : 'Pool Refund'}
+          onClose={() => setSelectedPoolTx(null)}
+          id="pool-detail-modal"
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 14 }}>
+            <div
+              className={`cat-icon ${selectedPoolTx.type === 'deposit' ? 'deposit' : 'refund'}`}
+              style={{ width: 36, height: 36 }}
+            >
+              {selectedPoolTx.type === 'deposit' ? <ArrowDownLeftIcon size={18} /> : <ArrowUpRightIcon size={18} />}
+            </div>
+            <span className={`badge ${selectedPoolTx.type === 'deposit' ? 'badge-pool' : 'badge-amber'}`}>
+              {selectedPoolTx.type === 'deposit' ? 'Pool Deposit' : 'Pool Refund'}
+            </span>
+          </div>
+
+          <div className="detail-grid">
+            <div className="detail-box">
+              <div className="mini-stat-label">Amount ({trip.currency})</div>
+              <div
+                className={`mini-stat-value amount ${
+                  selectedPoolTx.type === 'deposit' ? 'amount-pos' : 'amount-neg'
+                }`}
+              >
+                {selectedPoolTx.type === 'deposit' ? '+' : '-'}
+                {formatMoney(selectedPoolTx.amountCents, trip.currency)}
+              </div>
+            </div>
+            <div className="detail-box">
+              <div className="mini-stat-label">Member</div>
+              <div className="mini-stat-value">{selectedPoolTx.memberName}</div>
+            </div>
+            <div className="detail-box" style={{ gridColumn: '1 / -1' }}>
+              <div className="mini-stat-label">Date &amp; Time</div>
+              <div style={{ fontSize: '0.9rem', fontWeight: 600, marginTop: 3 }}>
+                {formatDateTime(selectedPoolTx.transactedAt)}
+              </div>
+            </div>
+          </div>
+
+          {selectedPoolTx.note && (
+            <div className="field" style={{ marginBottom: 14 }}>
+              <span className="field-label">Note</span>
+              <p style={{ margin: 0, fontSize: '0.92rem', color: 'var(--ink-muted)' }}>
+                {selectedPoolTx.note}
+              </p>
+            </div>
+          )}
+
+          {selectedPoolTx.receiptUrl && (
+            <div className="field">
+              <span className="field-label">Transfer proof</span>
+              <img
+                src={selectedPoolTx.receiptUrl}
+                alt={`Proof for ${selectedPoolTx.memberName}`}
+                className="receipt-thumb"
+                onClick={() =>
+                  onViewReceipt({
+                    src: selectedPoolTx.receiptUrl,
+                    title:
+                      selectedPoolTx.type === 'deposit'
+                        ? `Deposit by ${selectedPoolTx.memberName}`
+                        : `Refund to ${selectedPoolTx.memberName}`,
+                  })
+                }
+              />
+            </div>
+          )}
+
+          <div className="sheet-actions">
+            {canWrite && (
+              <button
+                type="button"
+                className="btn btn-danger-soft"
+                onClick={() => handleDeletePoolTx(selectedPoolTx)}
+              >
+                <TrashIcon size={16} /> Delete
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => setSelectedPoolTx(null)}
+            >
+              Close
+            </button>
+          </div>
+        </ModalSheet>
       )}
 
       {selectedExpense && (
@@ -425,6 +636,12 @@ function ExpenseFormModal({ trip, members, exchangeRates = [], expense, onClose,
   const [spentAtLocal, setSpentAtLocal] = useState(toLocalDateTimeInput(expense?.spentAt));
   const [paidBy, setPaidBy] = useState(() => {
     if (expense) return expense.paidFromPool ? 'pool' : String(expense.paidByMemberId);
+    if (
+      trip.keyPayerMemberId &&
+      members.some((m) => m.id === Number(trip.keyPayerMemberId))
+    ) {
+      return String(trip.keyPayerMemberId);
+    }
     if ((trip.summary?.poolBalanceCents || 0) > 0) return 'pool';
     return String(trip.myMemberId || members[0]?.id || 'pool');
   });
@@ -800,11 +1017,17 @@ function ExpenseFormModal({ trip, members, exchangeRates = [], expense, onClose,
               <option value="pool">
                 Shared Pool ({formatMoney(trip.summary?.poolBalanceCents || 0, trip.currency)})
               </option>
-              {members.map((m) => (
-                <option key={m.id} value={String(m.id)}>
-                  {m.displayName}
-                </option>
-              ))}
+              {members.map((m) => {
+                const isKeyPayer =
+                  trip.keyPayerMemberId !== null &&
+                  trip.keyPayerMemberId !== undefined &&
+                  Number(trip.keyPayerMemberId) === m.id;
+                return (
+                  <option key={m.id} value={String(m.id)}>
+                    {m.displayName}{isKeyPayer ? ' (Key Payer)' : ''}
+                  </option>
+                );
+              })}
             </select>
           </div>
         </div>

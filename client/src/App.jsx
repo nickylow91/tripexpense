@@ -8,12 +8,21 @@ import {
   CompassIcon,
   KeyIcon,
   LogOutIcon,
+  SettingsIcon,
   ShieldIcon,
 } from './components/Icons.jsx';
 import { LoginView } from './components/LoginView.jsx';
 import { SetupView } from './components/SetupView.jsx';
 import { TripDetailView } from './components/TripDetailView.jsx';
 import { TripsHomeView } from './components/TripsHomeView.jsx';
+import {
+  buildRoutePath,
+  goBackOrHome,
+  initHistoryState,
+  navigateTo,
+  parseRoute,
+  subscribeRoutePop,
+} from './utils/navigation.js';
 
 function readInviteTokenFromUrl() {
   try {
@@ -27,7 +36,11 @@ function clearInviteTokenFromUrl() {
   try {
     const url = new URL(window.location.href);
     url.searchParams.delete('invite');
-    window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+    window.history.replaceState(
+      window.history.state || { appRoute: true, appDepth: 0 },
+      '',
+      `${url.pathname}${url.search}${url.hash}`
+    );
   } catch {
     // ignore history errors
   }
@@ -38,14 +51,30 @@ export default function App() {
   const [needsSetup, setNeedsSetup] = useState(false);
   const [inviteToken, setInviteToken] = useState(() => readInviteTokenFromUrl());
   const [user, setUser] = useState(null);
-  const [view, setView] = useState('trips'); // 'trips' | 'trip' | 'admin'
-  const [activeTripId, setActiveTripId] = useState(null);
+  const [route, setRoute] = useState(() => parseRoute(window.location.pathname));
   const [activeTripMeta, setActiveTripMeta] = useState(null);
   const [showChangePassword, setShowChangePassword] = useState(false);
   const [toast, setToast] = useState(null);
 
+  const view = route.view;
+  const activeTripId = route.tripId;
+  const activeTab = route.tab;
+
+  const hasAndroidSettings =
+    typeof window !== 'undefined' && typeof window.TripExpenseAndroid?.openSettings === 'function';
+
   const notify = useCallback((message, isError = false) => {
     setToast({ message, isError, id: Date.now() });
+  }, []);
+
+  useEffect(() => {
+    initHistoryState();
+    return subscribeRoutePop((nextRoute) => {
+      setRoute(nextRoute);
+      if (nextRoute.view !== 'trip') {
+        setActiveTripMeta(null);
+      }
+    });
   }, []);
 
   useEffect(() => {
@@ -70,6 +99,15 @@ export default function App() {
     checkAuth();
   }, [checkAuth]);
 
+  function applyRoute(nextRoute, { replace = false } = {}) {
+    const path = buildRoutePath(nextRoute);
+    navigateTo(path, { replace });
+    setRoute(nextRoute);
+    if (nextRoute.view !== 'trip') {
+      setActiveTripMeta(null);
+    }
+  }
+
   async function handleLogout() {
     try {
       await apiFetch('/api/auth/logout', { method: 'POST' });
@@ -77,22 +115,34 @@ export default function App() {
       // ignore logout error
     }
     setUser(null);
-    setView('trips');
-    setActiveTripId(null);
-    setActiveTripMeta(null);
+    applyRoute({ view: 'trips', tripId: null, tab: 'expenses' }, { replace: true });
   }
 
-  function handleOpenTrip(id) {
-    setActiveTripId(id);
+  function handleOpenTrip(id, tab = 'expenses') {
     setActiveTripMeta(null);
-    setView('trip');
+    applyRoute({ view: 'trip', tripId: id, tab });
     window.scrollTo({ top: 0, behavior: 'instant' });
   }
 
+  const handleTabChange = useCallback(
+    (nextTab) => {
+      if (!activeTripId || nextTab === activeTab) return;
+      const next = { view: 'trip', tripId: activeTripId, tab: nextTab };
+      navigateTo(buildRoutePath(next));
+      setRoute(next);
+      window.scrollTo({ top: 0, behavior: 'instant' });
+    },
+    [activeTripId, activeTab]
+  );
+
   function handleBackToTrips() {
-    setActiveTripId(null);
-    setActiveTripMeta(null);
-    setView('trips');
+    if (view === 'trip' || view === 'admin') {
+      goBackOrHome('/');
+    }
+  }
+
+  function handleGoHomeDirect() {
+    applyRoute({ view: 'trips', tripId: null, tab: 'expenses' }, { replace: view === 'trips' });
   }
 
   const handleTripMeta = useCallback((t) => {
@@ -116,7 +166,7 @@ export default function App() {
           clearInviteTokenFromUrl();
           setInviteToken('');
           setUser(newUser);
-          setView('trips');
+          applyRoute({ view: 'trips', tripId: null, tab: 'expenses' }, { replace: true });
         }}
         onCancel={() => {
           clearInviteTokenFromUrl();
@@ -132,7 +182,7 @@ export default function App() {
         onComplete={(newUser) => {
           setNeedsSetup(false);
           setUser(newUser);
-          setView('trips');
+          applyRoute({ view: 'trips', tripId: null, tab: 'expenses' }, { replace: true });
         }}
       />
     );
@@ -143,7 +193,7 @@ export default function App() {
       <LoginView
         onLogin={(loggedUser) => {
           setUser(loggedUser);
-          setView('trips');
+          applyRoute(parseRoute(window.location.pathname), { replace: true });
         }}
       />
     );
@@ -160,7 +210,7 @@ export default function App() {
                   id="back-to-trips-btn"
                   type="button"
                   className="btn btn-ghost btn-icon"
-                  aria-label="Back to trips"
+                  aria-label="Back"
                   onClick={handleBackToTrips}
                 >
                   <ArrowLeftIcon size={20} />
@@ -176,7 +226,7 @@ export default function App() {
               <button
                 type="button"
                 className="brand-mark"
-                onClick={handleBackToTrips}
+                onClick={handleGoHomeDirect}
               >
                 <span className="brand-icon">
                   <CompassIcon size={18} />
@@ -192,11 +242,23 @@ export default function App() {
                 id="nav-admin-users-btn"
                 type="button"
                 className="btn btn-ghost btn-sm"
-                onClick={() => setView('admin')}
-                title="Admin: Users & SMTP Email"
+                onClick={() => applyRoute({ view: 'admin', tripId: null, tab: 'expenses' })}
+                title="Admin: Users & Invitations"
               >
                 <ShieldIcon size={17} />
                 <span className="nav-label">Admin</span>
+              </button>
+            )}
+            {hasAndroidSettings && (
+              <button
+                id="nav-android-settings-btn"
+                type="button"
+                className="btn btn-ghost btn-icon"
+                aria-label="App connection settings"
+                title="Server & connection settings"
+                onClick={() => window.TripExpenseAndroid.openSettings()}
+              >
+                <SettingsIcon size={18} />
               </button>
             )}
             <button
@@ -230,8 +292,10 @@ export default function App() {
         {view === 'trip' && activeTripId && (
           <TripDetailView
             tripId={activeTripId}
+            activeTab={activeTab}
+            onTabChange={handleTabChange}
             user={user}
-            onBack={handleBackToTrips}
+            onBack={handleGoHomeDirect}
             onTripMeta={handleTripMeta}
             notify={notify}
           />

@@ -185,6 +185,7 @@ export function calculateTripBalances({
   splits = [],
   poolTransactions = [],
   settlements = [],
+  keyPayerMemberId = null,
 }) {
   const memberMap = new Map();
   for (const m of members) {
@@ -284,73 +285,166 @@ export function calculateTripBalances({
     directExpenseCents,
   };
 
-  // Build greedy min-cash-flow transfer list.
-  // Include a virtual POOL node balanced at -pool.balanceCents so the sum of all nodes is 0.
-  const debtors = [];
-  const creditors = [];
-
-  for (const m of memberBalances) {
-    if (m.netBalanceCents < 0) {
-      debtors.push({ type: 'member', id: m.memberId, name: m.displayName, amount: -m.netBalanceCents });
-    } else if (m.netBalanceCents > 0) {
-      creditors.push({ type: 'member', id: m.memberId, name: m.displayName, amount: m.netBalanceCents });
-    }
-  }
-
-  if (pool.balanceCents > 0) {
-    // Pool holds leftover money -> refund from pool to members owed money
-    debtors.push({ type: 'pool', id: null, name: 'Shared Pool', amount: pool.balanceCents });
-  } else if (pool.balanceCents < 0) {
-    // Pool is overdrawn -> members top up into the pool
-    creditors.push({ type: 'pool', id: null, name: 'Shared Pool', amount: -pool.balanceCents });
-  }
+  const normalizedKeyPayerId =
+    keyPayerMemberId !== null && keyPayerMemberId !== undefined ? Number(keyPayerMemberId) : null;
+  const keyPayer =
+    normalizedKeyPayerId !== null && memberMap.has(normalizedKeyPayerId)
+      ? memberMap.get(normalizedKeyPayerId)
+      : null;
 
   const suggestedTransfers = [];
 
-  // Helper to settle the largest pairs greedily, preferring pool-cash matches cleanly
-  const sortNodes = (arr) =>
-    arr.sort((a, b) => {
-      if (b.amount !== a.amount) return b.amount - a.amount;
-      if (a.type !== b.type) return a.type === 'pool' ? -1 : 1;
-      return (a.id ?? 0) - (b.id ?? 0);
-    });
+  if (keyPayer) {
+    // Hub-and-spoke routing through keyPayer:
+    // 1. Every non-key debtor pays their exact deficit directly to keyPayer.
+    const nonKeyDebtors = memberBalances
+      .filter((m) => m.memberId !== keyPayer.memberId && m.netBalanceCents < 0)
+      .sort((a, b) => a.netBalanceCents - b.netBalanceCents || a.memberId - b.memberId);
 
-  while (debtors.length > 0 && creditors.length > 0) {
-    sortNodes(debtors);
-    sortNodes(creditors);
-
-    const debtor = debtors[0];
-    const creditor = creditors[0];
-    const transferAmount = Math.min(debtor.amount, creditor.amount);
-
-    if (transferAmount > 0) {
-      let kind = 'settlement';
-      if (debtor.type === 'pool' && creditor.type === 'member') {
-        kind = 'pool_refund';
-      } else if (debtor.type === 'member' && creditor.type === 'pool') {
-        kind = 'pool_topup';
-      }
+    for (const d of nonKeyDebtors) {
       suggestedTransfers.push({
-        kind,
-        fromType: debtor.type,
-        fromMemberId: debtor.id,
-        fromName: debtor.name,
-        toType: creditor.type,
-        toMemberId: creditor.id,
-        toName: creditor.name,
-        amountCents: transferAmount,
+        kind: 'settlement',
+        fromType: 'member',
+        fromMemberId: d.memberId,
+        fromName: d.displayName,
+        toType: 'member',
+        toMemberId: keyPayer.memberId,
+        toName: keyPayer.displayName,
+        amountCents: -d.netBalanceCents,
       });
     }
 
-    debtor.amount -= transferAmount;
-    creditor.amount -= transferAmount;
-    if (debtor.amount === 0) debtors.shift();
-    if (creditor.amount === 0) creditors.shift();
+    // 2. Reimburse non-key creditors from remaining positive pool first, then from keyPayer.
+    let remainingPool = pool.balanceCents;
+    const nonKeyCreditors = memberBalances
+      .filter((m) => m.memberId !== keyPayer.memberId && m.netBalanceCents > 0)
+      .sort((a, b) => b.netBalanceCents - a.netBalanceCents || a.memberId - b.memberId);
+
+    for (const c of nonKeyCreditors) {
+      let owed = c.netBalanceCents;
+      if (remainingPool > 0) {
+        const poolRefund = Math.min(remainingPool, owed);
+        if (poolRefund > 0) {
+          suggestedTransfers.push({
+            kind: 'pool_refund',
+            fromType: 'pool',
+            fromMemberId: null,
+            fromName: 'Shared Pool',
+            toType: 'member',
+            toMemberId: c.memberId,
+            toName: c.displayName,
+            amountCents: poolRefund,
+          });
+          remainingPool -= poolRefund;
+          owed -= poolRefund;
+        }
+      }
+      if (owed > 0) {
+        suggestedTransfers.push({
+          kind: 'settlement',
+          fromType: 'member',
+          fromMemberId: keyPayer.memberId,
+          fromName: keyPayer.displayName,
+          toType: 'member',
+          toMemberId: c.memberId,
+          toName: c.displayName,
+          amountCents: owed,
+        });
+      }
+    }
+
+    // 3. Reconcile remaining pool balance with keyPayer.
+    if (remainingPool > 0) {
+      suggestedTransfers.push({
+        kind: 'pool_refund',
+        fromType: 'pool',
+        fromMemberId: null,
+        fromName: 'Shared Pool',
+        toType: 'member',
+        toMemberId: keyPayer.memberId,
+        toName: keyPayer.displayName,
+        amountCents: remainingPool,
+      });
+    } else if (remainingPool < 0) {
+      suggestedTransfers.push({
+        kind: 'pool_topup',
+        fromType: 'member',
+        fromMemberId: keyPayer.memberId,
+        fromName: keyPayer.displayName,
+        toType: 'pool',
+        toMemberId: null,
+        toName: 'Shared Pool',
+        amountCents: -remainingPool,
+      });
+    }
+  } else {
+    // Build greedy min-cash-flow transfer list.
+    // Include a virtual POOL node balanced at -pool.balanceCents so the sum of all nodes is 0.
+    const debtors = [];
+    const creditors = [];
+
+    for (const m of memberBalances) {
+      if (m.netBalanceCents < 0) {
+        debtors.push({ type: 'member', id: m.memberId, name: m.displayName, amount: -m.netBalanceCents });
+      } else if (m.netBalanceCents > 0) {
+        creditors.push({ type: 'member', id: m.memberId, name: m.displayName, amount: m.netBalanceCents });
+      }
+    }
+
+    if (pool.balanceCents > 0) {
+      // Pool holds leftover money -> refund from pool to members owed money
+      debtors.push({ type: 'pool', id: null, name: 'Shared Pool', amount: pool.balanceCents });
+    } else if (pool.balanceCents < 0) {
+      // Pool is overdrawn -> members top up into the pool
+      creditors.push({ type: 'pool', id: null, name: 'Shared Pool', amount: -pool.balanceCents });
+    }
+
+    // Helper to settle the largest pairs greedily, preferring pool-cash matches cleanly
+    const sortNodes = (arr) =>
+      arr.sort((a, b) => {
+        if (b.amount !== a.amount) return b.amount - a.amount;
+        if (a.type !== b.type) return a.type === 'pool' ? -1 : 1;
+        return (a.id ?? 0) - (b.id ?? 0);
+      });
+
+    while (debtors.length > 0 && creditors.length > 0) {
+      sortNodes(debtors);
+      sortNodes(creditors);
+
+      const debtor = debtors[0];
+      const creditor = creditors[0];
+      const transferAmount = Math.min(debtor.amount, creditor.amount);
+
+      if (transferAmount > 0) {
+        let kind = 'settlement';
+        if (debtor.type === 'pool' && creditor.type === 'member') {
+          kind = 'pool_refund';
+        } else if (debtor.type === 'member' && creditor.type === 'pool') {
+          kind = 'pool_topup';
+        }
+        suggestedTransfers.push({
+          kind,
+          fromType: debtor.type,
+          fromMemberId: debtor.id,
+          fromName: debtor.name,
+          toType: creditor.type,
+          toMemberId: creditor.id,
+          toName: creditor.name,
+          amountCents: transferAmount,
+        });
+      }
+
+      debtor.amount -= transferAmount;
+      creditor.amount -= transferAmount;
+      if (debtor.amount === 0) debtors.shift();
+      if (creditor.amount === 0) creditors.shift();
+    }
   }
 
   return {
     pool,
     members: memberBalances,
     suggestedTransfers,
+    keyPayerMemberId: keyPayer ? keyPayer.memberId : null,
   };
 }

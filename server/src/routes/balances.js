@@ -52,12 +52,14 @@ export function createBalancesRouter({ db }) {
       splits,
       poolTransactions,
       settlements,
+      keyPayerMemberId: req.trip.key_payer_member_id ?? null,
     });
 
     res.json({
       pool: calc.pool,
       members: calc.members,
       suggestedTransfers: calc.suggestedTransfers,
+      keyPayerMemberId: calc.keyPayerMemberId,
       settlements: settlements.map((s) => formatSettlement(s, memberMap)),
     });
   });

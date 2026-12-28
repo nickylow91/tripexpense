@@ -11,7 +11,7 @@ import {
   revokeSession,
   verifyPassword,
 } from '../services/auth.js';
-import { hashInviteToken } from '../services/mailer.js';
+import { hashInviteToken } from '../services/invites.js';
 import { asyncHandler, httpError } from '../utils/http.js';
 
 const USERNAME_RE = /^[a-zA-Z0-9._-]{2,32}$/;

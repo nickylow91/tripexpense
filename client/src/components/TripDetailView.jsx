@@ -14,8 +14,15 @@ const TABS = [
   { id: 'members', label: 'Members', Icon: UsersIcon },
 ];
 
-export function TripDetailView({ tripId, user, onBack, onTripMeta, notify }) {
-  const [activeTab, setActiveTab] = useState('expenses');
+export function TripDetailView({
+  tripId,
+  activeTab = 'expenses',
+  onTabChange,
+  user,
+  onBack,
+  onTripMeta,
+  notify,
+}) {
   const [trip, setTrip] = useState(null);
   const [members, setMembers] = useState([]);
   const [exchangeRates, setExchangeRates] = useState([]);
@@ -72,6 +79,7 @@ export function TripDetailView({ tripId, user, onBack, onTripMeta, notify }) {
   }
 
   const canWrite = trip.myAccessLevel === 'write';
+  const poolTransactions = poolData?.transactions || [];
 
   return (
     <div>
@@ -91,7 +99,7 @@ export function TripDetailView({ tripId, user, onBack, onTripMeta, notify }) {
             role="tab"
             aria-selected={activeTab === id}
             className={activeTab === id ? 'active' : ''}
-            onClick={() => setActiveTab(id)}
+            onClick={() => onTabChange?.(id)}
           >
             <Icon size={17} /> {label}
           </button>
@@ -104,6 +112,7 @@ export function TripDetailView({ tripId, user, onBack, onTripMeta, notify }) {
           members={members}
           exchangeRates={exchangeRates}
           expenses={expenses}
+          poolTransactions={poolTransactions}
           canWrite={canWrite}
           onReload={loadAll}
           onViewReceipt={setLightbox}
@@ -124,9 +133,13 @@ export function TripDetailView({ tripId, user, onBack, onTripMeta, notify }) {
       {activeTab === 'balances' && (
         <BalancesTab
           trip={trip}
+          members={members}
+          expenses={expenses}
+          poolTransactions={poolTransactions}
           balancesData={balancesData}
           canWrite={canWrite}
           onReload={loadAll}
+          onViewReceipt={setLightbox}
           notify={notify}
         />
       )}
@@ -150,7 +163,7 @@ export function TripDetailView({ tripId, user, onBack, onTripMeta, notify }) {
             id={`tab-mobile-${id}`}
             type="button"
             className={activeTab === id ? 'active' : ''}
-            onClick={() => setActiveTab(id)}
+            onClick={() => onTabChange?.(id)}
           >
             <Icon size={20} />
             <span>{label}</span>

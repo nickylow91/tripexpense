@@ -1,7 +1,10 @@
 import { useEffect } from 'react';
+import { useOverlayBackStack } from '../utils/navigation.js';
 import { CloseIcon, DownloadIcon } from './Icons.jsx';
 
 export function ReceiptLightbox({ src, title = 'Receipt', onClose }) {
+  useOverlayBackStack(onClose);
+
   useEffect(() => {
     const onKey = (e) => {
       if (e.key === 'Escape') onClose();

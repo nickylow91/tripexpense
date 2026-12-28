@@ -1,7 +1,10 @@
 import { useEffect } from 'react';
+import { useOverlayBackStack } from '../utils/navigation.js';
 import { CloseIcon } from './Icons.jsx';
 
 export function ModalSheet({ title, onClose, children, id }) {
+  useOverlayBackStack(onClose);
+
   useEffect(() => {
     const onKey = (e) => {
       if (e.key === 'Escape') onClose();

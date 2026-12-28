@@ -219,6 +219,28 @@ export const UserPlusIcon = ({ size = 16 }) => (
   </Icon>
 );
 
+export const ShareIcon = ({ size = 17 }) => (
+  <Icon size={size}>
+    <circle cx="18" cy="5" r="3" />
+    <circle cx="6" cy="12" r="3" />
+    <circle cx="18" cy="19" r="3" />
+    <line x1="8.59" x2="15.42" y1="13.51" y2="17.49" />
+    <line x1="15.41" x2="8.59" y1="6.51" y2="10.49" />
+  </Icon>
+);
+
+export const ChevronRightIcon = ({ size = 17 }) => (
+  <Icon size={size}>
+    <path d="m9 18 6-6-6-6" />
+  </Icon>
+);
+
+export const StarIcon = ({ size = 13 }) => (
+  <Icon size={size}>
+    <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
+  </Icon>
+);
+
 export function CategoryIcon({ category, size = 19 }) {
   switch (category) {
     case 'food':

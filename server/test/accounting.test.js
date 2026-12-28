@@ -251,6 +251,155 @@ describe('calculateTripBalances', () => {
       assert.equal(m.netBalanceCents, 0);
     }
   });
+
+  it('routes all debtor payments through keyPayer when keyPayerMemberId is set', () => {
+    // 3 members: Alice (1, Key Payer), Bob (2), Charlie (3)
+    // Bob owes 3000, Charlie owes 2000, Alice paid 5000 extra -> pool is 0
+    const expenses = [
+      { id: 1, amount_cents: 6000, paid_from_pool: 0, paid_by_member_id: 1 },
+      { id: 2, amount_cents: 3000, paid_from_pool: 0, paid_by_member_id: 3 },
+    ];
+    const splits = [
+      { expense_id: 1, member_id: 1, amount_cents: 2000 },
+      { expense_id: 1, member_id: 2, amount_cents: 2000 },
+      { expense_id: 1, member_id: 3, amount_cents: 2000 },
+      { expense_id: 2, member_id: 1, amount_cents: 1000 },
+      { expense_id: 2, member_id: 2, amount_cents: 1000 },
+      { expense_id: 2, member_id: 3, amount_cents: 1000 },
+    ];
+    // Net: Alice +3000, Bob -3000, Charlie 0
+    // Add another expense paid by Charlie so Charlie is a creditor too:
+    expenses.push({ id: 3, amount_cents: 3000, paid_from_pool: 0, paid_by_member_id: 3 });
+    splits.push(
+      { expense_id: 3, member_id: 1, amount_cents: 1000 },
+      { expense_id: 3, member_id: 2, amount_cents: 1000 },
+      { expense_id: 3, member_id: 3, amount_cents: 1000 }
+    );
+    // Net: Alice +2000, Bob -4000, Charlie +2000. Key payer = Alice (1).
+    const calc = calculateTripBalances({
+      members,
+      expenses,
+      splits,
+      keyPayerMemberId: 1,
+    });
+    assert.equal(calc.keyPayerMemberId, 1);
+    assert.deepEqual(
+      calc.suggestedTransfers.map((t) => ({
+        kind: t.kind,
+        from: t.fromName,
+        to: t.toName,
+        amount: t.amountCents,
+      })),
+      [
+        { kind: 'settlement', from: 'Bob', to: 'Alice', amount: 4000 },
+        { kind: 'settlement', from: 'Alice', to: 'Charlie', amount: 2000 },
+      ]
+    );
+
+    // Apply suggested settlements -> all zero out
+    const settled = calculateTripBalances({
+      members,
+      expenses,
+      splits,
+      keyPayerMemberId: 1,
+      settlements: calc.suggestedTransfers.map((t, i) => ({
+        id: i + 1,
+        from_member_id: t.fromMemberId,
+        to_member_id: t.toMemberId,
+        amount_cents: t.amountCents,
+      })),
+    });
+    assert.equal(settled.suggestedTransfers.length, 0);
+    for (const m of settled.members) assert.equal(m.netBalanceCents, 0);
+  });
+
+  it('reconciles positive and negative shared pool balances with keyPayer', () => {
+    // Positive pool: Alice(1) & Bob(2) deposit 5000 each, spend 4000 from pool, Bob owes Charlie(3) 3000 via Alice key payer
+    const posPool = [{ id: 1, member_id: 1, type: 'deposit', amount_cents: 6000 }];
+    const posExp = [
+      { id: 1, amount_cents: 3000, paid_from_pool: 1, paid_by_member_id: null },
+      { id: 2, amount_cents: 3000, paid_from_pool: 0, paid_by_member_id: 2 },
+    ];
+    const posSplits = [
+      { expense_id: 1, member_id: 1, amount_cents: 1000 },
+      { expense_id: 1, member_id: 2, amount_cents: 1000 },
+      { expense_id: 1, member_id: 3, amount_cents: 1000 },
+      { expense_id: 2, member_id: 1, amount_cents: 1000 },
+      { expense_id: 2, member_id: 2, amount_cents: 1000 },
+      { expense_id: 2, member_id: 3, amount_cents: 1000 },
+    ];
+    // Pool balance = +3000. Net: Alice +4000, Bob +1000, Charlie -2000.
+    const posCalc = calculateTripBalances({
+      members,
+      expenses: posExp,
+      splits: posSplits,
+      poolTransactions: posPool,
+      keyPayerMemberId: 1,
+    });
+    const nextPoolPos = [...posPool];
+    const nextSettlePos = [];
+    for (const t of posCalc.suggestedTransfers) {
+      if (t.kind === 'pool_refund') {
+        nextPoolPos.push({ id: nextPoolPos.length + 1, member_id: t.toMemberId, type: 'refund', amount_cents: t.amountCents });
+      } else if (t.kind === 'pool_topup') {
+        nextPoolPos.push({ id: nextPoolPos.length + 1, member_id: t.fromMemberId, type: 'deposit', amount_cents: t.amountCents });
+      } else {
+        nextSettlePos.push({ id: nextSettlePos.length + 1, from_member_id: t.fromMemberId, to_member_id: t.toMemberId, amount_cents: t.amountCents });
+      }
+    }
+    const posZero = calculateTripBalances({
+      members,
+      expenses: posExp,
+      splits: posSplits,
+      poolTransactions: nextPoolPos,
+      settlements: nextSettlePos,
+      keyPayerMemberId: 1,
+    });
+    assert.equal(posZero.pool.balanceCents, 0);
+    for (const m of posZero.members) assert.equal(m.netBalanceCents, 0);
+
+    // Negative pool (overdrawn by 2000) with keyPayer = Bob (2)
+    const negPool = [{ id: 1, member_id: 1, type: 'deposit', amount_cents: 1000 }];
+    const negCalc = calculateTripBalances({
+      members,
+      expenses: posExp,
+      splits: posSplits,
+      poolTransactions: negPool,
+      keyPayerMemberId: 2,
+    });
+    assert.equal(negCalc.keyPayerMemberId, 2);
+    const nextPoolNeg = [...negPool];
+    const nextSettleNeg = [];
+    for (const t of negCalc.suggestedTransfers) {
+      if (t.kind === 'pool_refund') {
+        nextPoolNeg.push({ id: nextPoolNeg.length + 1, member_id: t.toMemberId, type: 'refund', amount_cents: t.amountCents });
+      } else if (t.kind === 'pool_topup') {
+        nextPoolNeg.push({ id: nextPoolNeg.length + 1, member_id: t.fromMemberId, type: 'deposit', amount_cents: t.amountCents });
+      } else {
+        nextSettleNeg.push({ id: nextSettleNeg.length + 1, from_member_id: t.fromMemberId, to_member_id: t.toMemberId, amount_cents: t.amountCents });
+      }
+    }
+    const negZero = calculateTripBalances({
+      members,
+      expenses: posExp,
+      splits: posSplits,
+      poolTransactions: nextPoolNeg,
+      settlements: nextSettleNeg,
+      keyPayerMemberId: 2,
+    });
+    assert.equal(negZero.pool.balanceCents, 0);
+    for (const m of negZero.members) assert.equal(m.netBalanceCents, 0);
+
+    // Unknown keyPayer falls back cleanly to greedy mode with keyPayerMemberId: null
+    const fallback = calculateTripBalances({
+      members,
+      expenses: posExp,
+      splits: posSplits,
+      poolTransactions: posPool,
+      keyPayerMemberId: 999,
+    });
+    assert.equal(fallback.keyPayerMemberId, null);
+  });
 });
 
 describe('convertToBaseCents & rescaleExactSplits', () => {
