@@ -10,8 +10,16 @@ import {
   MailIcon,
   PlusIcon,
   TrashIcon,
+  UserPlusIcon,
 } from './Icons.jsx';
 import { ModalSheet } from './ModalSheet.jsx';
+
+function suggestUsernameFromName(name) {
+  return String(name || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '')
+    .slice(0, 32);
+}
 
 export function MembersTab({
   trip,
@@ -24,6 +32,7 @@ export function MembersTab({
   notify,
 }) {
   const [showAdd, setShowAdd] = useState(false);
+  const [assigningGuest, setAssigningGuest] = useState(null);
   const [showRateModal, setShowRateModal] = useState(false);
   const [editingRate, setEditingRate] = useState(null);
   const [inviteInfo, setInviteInfo] = useState(null);
@@ -207,6 +216,18 @@ export function MembersTab({
                   {m.accessLevel === 'write' ? 'Write' : 'Read Only'}
                 </span>
               )}
+              {canWrite && !m.userId && (
+                <button
+                  id={`assign-guest-${m.id}`}
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  style={{ minHeight: 34, padding: '0 10px', fontSize: '0.8rem' }}
+                  title="Assign a login account to replace this guest"
+                  onClick={() => setAssigningGuest(m)}
+                >
+                  <UserPlusIcon size={14} /> Assign Account
+                </button>
+              )}
               {isAdmin && m.userId && m.userId !== user.id && (
                 <button
                   type="button"
@@ -379,18 +400,49 @@ export function MembersTab({
           onClose={() => setShowAdd(false)}
           onAdded={(result) => {
             setShowAdd(false);
+            const actionText = result?.replacedGuest
+              ? `Guest replaced with ${result.member?.displayName}`
+              : 'Member added';
             if (result?.inviteUrl && !result.inviteSent) {
               setInviteInfo({
                 name: result.member?.displayName || 'Member',
                 url: result.inviteUrl,
                 note: result.inviteError
-                  ? `Member added! Email could not be sent (${result.inviteError}). Share this link directly:`
-                  : 'Member added! Share this one-time invitation link (valid for 7 days):',
+                  ? `${actionText}! Email could not be sent (${result.inviteError}). Share this link directly:`
+                  : `${actionText}! Share this one-time invitation link (valid for 7 days):`,
               });
             } else if (result?.inviteSent) {
-              notify(`Added & invited ${result.member?.displayName} by email`);
+              notify(`${actionText} & invited by email`);
             } else {
-              notify('Member added');
+              notify(actionText);
+            }
+            onReload();
+          }}
+        />
+      )}
+
+      {assigningGuest && (
+        <AssignGuestModal
+          tripId={trip.id}
+          guest={assigningGuest}
+          isAdmin={isAdmin}
+          existingMembers={members}
+          onClose={() => setAssigningGuest(null)}
+          onAssigned={(result) => {
+            setAssigningGuest(null);
+            const targetName = result?.member?.displayName || assigningGuest.displayName;
+            if (result?.inviteUrl && !result.inviteSent) {
+              setInviteInfo({
+                name: targetName,
+                url: result.inviteUrl,
+                note: result.inviteError
+                  ? `Replaced guest with ${targetName}! Email could not be sent (${result.inviteError}). Share this link directly:`
+                  : `Replaced guest with ${targetName}! Share this one-time invitation link (valid for 7 days):`,
+              });
+            } else if (result?.inviteSent) {
+              notify(`Replaced guest with ${targetName} & sent invite email`);
+            } else {
+              notify(`Assigned ${targetName} to replace guest`);
             }
             onReload();
           }}
@@ -586,12 +638,16 @@ function AddMemberModal({ tripId, isAdmin, existingMembers, onClose, onAdded }) 
   const [invUsername, setInvUsername] = useState('');
   const [invDisplayName, setInvDisplayName] = useState('');
   const [invEmail, setInvEmail] = useState('');
+  const [invPassword, setInvPassword] = useState('');
   const [invSendEmail, setInvSendEmail] = useState(true);
+  const [invGenInvite, setInvGenInvite] = useState(false);
+  const [replaceGuestId, setReplaceGuestId] = useState('');
 
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
 
   const existingUserIds = new Set(existingMembers.map((m) => m.userId).filter(Boolean));
+  const guestMembers = existingMembers.filter((m) => !m.userId);
 
   useEffect(() => {
     apiFetch('/api/users/directory')
@@ -608,6 +664,19 @@ function AddMemberModal({ tripId, isAdmin, existingMembers, onClose, onAdded }) 
       .catch(() => {});
   }, []);
 
+  function handleSelectReplaceGuest(guestIdStr) {
+    setReplaceGuestId(guestIdStr);
+    if (!guestIdStr) return;
+    const found = guestMembers.find((g) => String(g.id) === guestIdStr);
+    if (!found) return;
+    if (!invDisplayName.trim()) setInvDisplayName(found.displayName);
+    if (!invUsername.trim()) {
+      const suggested = suggestUsernameFromName(found.displayName);
+      if (suggested.length >= 2) setInvUsername(suggested);
+    }
+    if (!invEmail.trim() && found.email) setInvEmail(found.email);
+  }
+
   async function handleSubmit(e) {
     e.preventDefault();
     setError('');
@@ -622,8 +691,11 @@ function AddMemberModal({ tripId, isAdmin, existingMembers, onClose, onAdded }) 
           username: invUsername.trim(),
           displayName: invDisplayName.trim(),
           email: invEmail.trim(),
+          password: invPassword,
           accessLevel,
           sendInvite: invSendEmail,
+          generateInvite: invGenInvite || invSendEmail || !invPassword,
+          replaceGuestMemberId: replaceGuestId ? Number(replaceGuestId) : null,
         };
       } else {
         payload = {
@@ -712,6 +784,24 @@ function AddMemberModal({ tripId, isAdmin, existingMembers, onClose, onAdded }) 
 
         {mode === 'invite' && (
           <>
+            {guestMembers.length > 0 && (
+              <div className="field">
+                <label htmlFor="am-inv-replace-guest">Replace existing guest (optional)</label>
+                <select
+                  id="am-inv-replace-guest"
+                  className="select"
+                  value={replaceGuestId}
+                  onChange={(e) => handleSelectReplaceGuest(e.target.value)}
+                >
+                  <option value="">None — add as new member</option>
+                  {guestMembers.map((g) => (
+                    <option key={g.id} value={String(g.id)}>
+                      {g.displayName} (keeps all expenses &amp; balances)
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
             <div className="input-row two-col">
               <div className="field">
                 <label htmlFor="am-inv-username">Username</label>
@@ -738,17 +828,33 @@ function AddMemberModal({ tripId, isAdmin, existingMembers, onClose, onAdded }) 
                 />
               </div>
             </div>
-            <div className="field">
-              <label htmlFor="am-inv-email">Email address</label>
-              <input
-                id="am-inv-email"
-                className="input"
-                type="email"
-                placeholder="chloe@example.com"
-                required
-                value={invEmail}
-                onChange={(e) => setInvEmail(e.target.value)}
-              />
+            <div className="input-row two-col">
+              <div className="field">
+                <label htmlFor="am-inv-email">
+                  Email address {invSendEmail ? '' : '(optional)'}
+                </label>
+                <input
+                  id="am-inv-email"
+                  className="input"
+                  type="email"
+                  placeholder="chloe@example.com"
+                  required={invSendEmail}
+                  value={invEmail}
+                  onChange={(e) => setInvEmail(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="am-inv-password">Password (optional)</label>
+                <input
+                  id="am-inv-password"
+                  className="input"
+                  type="password"
+                  minLength={0}
+                  placeholder="Optional — set via invite"
+                  value={invPassword}
+                  onChange={(e) => setInvPassword(e.target.value)}
+                />
+              </div>
             </div>
             <div className="field">
               <label htmlFor="am-inv-access">Trip access level</label>
@@ -762,15 +868,30 @@ function AddMemberModal({ tripId, isAdmin, existingMembers, onClose, onAdded }) 
                 <option value="read">Read Only (view ledger &amp; receipts only)</option>
               </select>
             </div>
-            <label style={{ display: 'flex', alignItems: 'center', gap: 9, cursor: 'pointer', fontSize: '0.88rem' }}>
-              <input
-                type="checkbox"
-                checked={invSendEmail}
-                onChange={(e) => setInvSendEmail(e.target.checked)}
-                style={{ width: 17, height: 17, accentColor: 'var(--primary)' }}
-              />
-              Send invitation email now (via SMTP settings)
-            </label>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 9, cursor: 'pointer', fontSize: '0.88rem' }}>
+                <input
+                  type="checkbox"
+                  checked={invSendEmail}
+                  onChange={(e) => {
+                    setInvSendEmail(e.target.checked);
+                    if (e.target.checked) setInvGenInvite(true);
+                  }}
+                  style={{ width: 17, height: 17, accentColor: 'var(--primary)' }}
+                />
+                Send invitation email now (via SMTP settings)
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 9, cursor: 'pointer', fontSize: '0.88rem' }}>
+                <input
+                  type="checkbox"
+                  checked={invGenInvite || invSendEmail || !invPassword}
+                  disabled={invSendEmail || !invPassword}
+                  onChange={(e) => setInvGenInvite(e.target.checked)}
+                  style={{ width: 17, height: 17, accentColor: 'var(--primary)' }}
+                />
+                Generate copyable invite link
+              </label>
+            </div>
           </>
         )}
 
@@ -811,7 +932,278 @@ function AddMemberModal({ tripId, isAdmin, existingMembers, onClose, onAdded }) 
             Cancel
           </button>
           <button id="am-submit-btn" type="submit" className="btn btn-primary" disabled={saving}>
-            {saving ? 'Saving…' : mode === 'invite' ? 'Create & Invite' : 'Add Member'}
+            {saving
+              ? 'Saving…'
+              : mode === 'invite'
+              ? replaceGuestId
+                ? 'Replace Guest & Create'
+                : 'Create & Invite'
+              : 'Add Member'}
+          </button>
+        </div>
+      </form>
+    </ModalSheet>
+  );
+}
+
+function AssignGuestModal({ tripId, guest, isAdmin, existingMembers, onClose, onAssigned }) {
+  const [mode, setMode] = useState(isAdmin ? 'create' : 'existing');
+  const [directory, setDirectory] = useState([]);
+  const [userId, setUserId] = useState('');
+  const [username, setUsername] = useState(() => suggestUsernameFromName(guest.displayName));
+  const [displayName, setDisplayName] = useState(guest.displayName || '');
+  const [email, setEmail] = useState(guest.email || '');
+  const [password, setPassword] = useState('');
+  const [accessLevel, setAccessLevel] = useState('read');
+  const [sendInvite, setSendInvite] = useState(false);
+  const [generateInvite, setGenerateInvite] = useState(true);
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  const existingUserIds = new Set(existingMembers.map((m) => m.userId).filter(Boolean));
+
+  useEffect(() => {
+    apiFetch('/api/users/directory')
+      .then((d) => {
+        const available = (d.users || []).filter((u) => !existingUserIds.has(u.id));
+        setDirectory(available);
+        if (available.length > 0) {
+          setUserId(String(available[0].id));
+          if (!isAdmin) setAccessLevel(available[0].defaultAccess || 'read');
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  async function handleSubmit(e) {
+    e.preventDefault();
+    setError('');
+    setSaving(true);
+    try {
+      let data;
+      if (mode === 'create') {
+        data = await apiFetch(`/api/trips/${tripId}/members`, {
+          method: 'POST',
+          json: {
+            createAccount: true,
+            replaceGuestMemberId: guest.id,
+            username: username.trim(),
+            displayName: displayName.trim(),
+            email: email.trim(),
+            password,
+            accessLevel,
+            sendInvite,
+            generateInvite: generateInvite || sendInvite || !password,
+          },
+        });
+      } else {
+        const selectedUser = directory.find((u) => String(u.id) === userId);
+        data = await apiFetch(`/api/trips/${tripId}/members/${guest.id}`, {
+          method: 'PATCH',
+          json: {
+            userId: Number(userId),
+            displayName: selectedUser?.displayName || guest.displayName,
+            email: selectedUser?.email || guest.email || '',
+            accessLevel,
+          },
+        });
+      }
+      onAssigned(data);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <ModalSheet
+      title={`Assign Account — ${guest.displayName}`}
+      onClose={onClose}
+      id="assign-guest-modal"
+    >
+      <form className="form-stack" onSubmit={handleSubmit}>
+        {error && <div className="alert alert-error">{error}</div>}
+
+        <div className="alert alert-info" style={{ fontSize: '0.85rem' }}>
+          <span>
+            Replaces guest <strong>{guest.displayName}</strong> in-place so all existing expenses, splits, pool deposits, and balances are preserved.
+          </span>
+        </div>
+
+        {isAdmin && (
+          <div className="segmented">
+            <button
+              type="button"
+              className={mode === 'create' ? 'active' : ''}
+              onClick={() => setMode('create')}
+            >
+              Create New User
+            </button>
+            <button
+              type="button"
+              className={mode === 'existing' ? 'active' : ''}
+              disabled={directory.length === 0}
+              onClick={() => setMode('existing')}
+            >
+              Link Existing
+            </button>
+          </div>
+        )}
+
+        {mode === 'create' ? (
+          <>
+            <div className="input-row two-col">
+              <div className="field">
+                <label htmlFor="ag-username">Username</label>
+                <input
+                  id="ag-username"
+                  className="input"
+                  type="text"
+                  placeholder="e.g., mina"
+                  required
+                  autoFocus
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="ag-display-name">Display name</label>
+                <input
+                  id="ag-display-name"
+                  className="input"
+                  type="text"
+                  required
+                  value={displayName}
+                  onChange={(e) => setDisplayName(e.target.value)}
+                />
+              </div>
+            </div>
+
+            <div className="input-row two-col">
+              <div className="field">
+                <label htmlFor="ag-email">
+                  Email address {sendInvite ? '' : '(optional)'}
+                </label>
+                <input
+                  id="ag-email"
+                  className="input"
+                  type="email"
+                  placeholder="name@example.com"
+                  required={sendInvite}
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="ag-password">
+                  Password {sendInvite || generateInvite ? '(optional)' : ''}
+                </label>
+                <input
+                  id="ag-password"
+                  className="input"
+                  type="password"
+                  minLength={sendInvite || generateInvite ? 0 : 8}
+                  placeholder={sendInvite || generateInvite ? 'Optional — set via invite' : 'Min 8 characters'}
+                  required={!sendInvite && !generateInvite}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                />
+              </div>
+            </div>
+
+            <div className="field">
+              <label htmlFor="ag-access">Trip access level</label>
+              <select
+                id="ag-access"
+                className="select"
+                value={accessLevel}
+                onChange={(e) => setAccessLevel(e.target.value)}
+              >
+                <option value="write">Write (add/edit expenses, pool &amp; settlements)</option>
+                <option value="read">Read Only (view ledger &amp; receipts only)</option>
+              </select>
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 9, cursor: 'pointer', fontSize: '0.88rem' }}>
+                <input
+                  id="ag-send-invite"
+                  type="checkbox"
+                  checked={sendInvite}
+                  onChange={(e) => {
+                    setSendInvite(e.target.checked);
+                    if (e.target.checked) setGenerateInvite(true);
+                  }}
+                  style={{ width: 17, height: 17, accentColor: 'var(--primary)' }}
+                />
+                Send invitation email via SMTP
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 9, cursor: 'pointer', fontSize: '0.88rem' }}>
+                <input
+                  id="ag-gen-invite"
+                  type="checkbox"
+                  checked={generateInvite || sendInvite || !password}
+                  disabled={sendInvite || !password}
+                  onChange={(e) => setGenerateInvite(e.target.checked)}
+                  style={{ width: 17, height: 17, accentColor: 'var(--primary)' }}
+                />
+                Generate copyable invite link
+              </label>
+            </div>
+          </>
+        ) : directory.length === 0 ? (
+          <div className="alert alert-readonly">
+            No unlinked user accounts are available. Ask an admin to create a new user account.
+          </div>
+        ) : (
+          <>
+            <div className="field">
+              <label htmlFor="ag-existing-user">Select existing user</label>
+              <select
+                id="ag-existing-user"
+                className="select"
+                value={userId}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setUserId(val);
+                  const found = directory.find((u) => String(u.id) === val);
+                  if (found) setAccessLevel(found.defaultAccess || 'read');
+                }}
+              >
+                {directory.map((u) => (
+                  <option key={u.id} value={String(u.id)}>
+                    {u.displayName} (@{u.username}){u.email ? ` — ${u.email}` : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="ag-existing-access">Trip access level</label>
+              <select
+                id="ag-existing-access"
+                className="select"
+                value={accessLevel}
+                onChange={(e) => setAccessLevel(e.target.value)}
+              >
+                <option value="write">Write (add/edit expenses, pool &amp; settlements)</option>
+                <option value="read">Read Only (view ledger &amp; receipts only)</option>
+              </select>
+            </div>
+          </>
+        )}
+
+        <div className="sheet-actions">
+          <button type="button" className="btn btn-secondary" onClick={onClose}>
+            Cancel
+          </button>
+          <button
+            id="ag-submit-btn"
+            type="submit"
+            className="btn btn-primary"
+            disabled={saving || (mode === 'existing' && directory.length === 0)}
+          >
+            {saving ? 'Assigning…' : mode === 'create' ? 'Create & Assign' : 'Link Account'}
           </button>
         </div>
       </form>

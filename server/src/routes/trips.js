@@ -532,6 +532,12 @@ export function createTripsRouter({ db, config, transportFactory }) {
         const email = String(req.body?.email || '').trim().slice(0, 254);
         const rawPassword = String(req.body?.password || '');
         const sendInvite = req.body?.sendInvite !== false;
+        const generateInvite = Boolean(req.body?.generateInvite) || sendInvite || !rawPassword;
+        const rawReplaceGuestId = req.body?.replaceGuestMemberId;
+        const replaceGuestMemberId =
+          rawReplaceGuestId !== undefined && rawReplaceGuestId !== null && String(rawReplaceGuestId).trim() !== ''
+            ? parsePositiveInt(rawReplaceGuestId, 'replaceGuestMemberId')
+            : null;
 
         if (!USERNAME_RE.test(username)) {
           throw httpError(
@@ -561,6 +567,18 @@ export function createTripsRouter({ db, config, transportFactory }) {
           : generateUnusablePasswordHash();
 
         const { userRow, memberRow } = withTransaction(db, () => {
+          if (replaceGuestMemberId) {
+            const guestRow = db
+              .prepare('SELECT * FROM trip_members WHERE id = ? AND trip_id = ?')
+              .get(replaceGuestMemberId, tripId);
+            if (!guestRow) {
+              throw httpError(404, 'Guest member not found in this trip');
+            }
+            if (guestRow.user_id !== null) {
+              throw httpError(409, 'Selected trip member is already linked to a user account');
+            }
+          }
+
           const uInfo = db
             .prepare(
               `INSERT INTO users (username, display_name, email, password_hash, role, default_access, is_active)
@@ -568,12 +586,25 @@ export function createTripsRouter({ db, config, transportFactory }) {
             )
             .run(username, displayName, email, passwordHash, accessLevel);
           const uid = Number(uInfo.lastInsertRowid);
-          const mInfo = db
-            .prepare(
-              `INSERT INTO trip_members (trip_id, user_id, display_name, email, access_level)
-               VALUES (?, ?, ?, ?, ?)`
-            )
-            .run(tripId, uid, displayName, email, accessLevel);
+
+          let memberId;
+          if (replaceGuestMemberId) {
+            db.prepare(
+              `UPDATE trip_members
+               SET user_id = ?, display_name = ?, email = ?, access_level = ?
+               WHERE id = ? AND trip_id = ?`
+            ).run(uid, displayName, email, accessLevel, replaceGuestMemberId, tripId);
+            memberId = replaceGuestMemberId;
+          } else {
+            const mInfo = db
+              .prepare(
+                `INSERT INTO trip_members (trip_id, user_id, display_name, email, access_level)
+                 VALUES (?, ?, ?, ?, ?)`
+              )
+              .run(tripId, uid, displayName, email, accessLevel);
+            memberId = Number(mInfo.lastInsertRowid);
+          }
+
           db.prepare("UPDATE trips SET updated_at = datetime('now') WHERE id = ?").run(tripId);
           return {
             userRow: db.prepare('SELECT * FROM users WHERE id = ?').get(uid),
@@ -584,7 +615,7 @@ export function createTripsRouter({ db, config, transportFactory }) {
                  LEFT JOIN users u ON u.id = tm.user_id
                  WHERE tm.id = ?`
               )
-              .get(Number(mInfo.lastInsertRowid)),
+              .get(memberId),
           };
         });
 
@@ -593,7 +624,7 @@ export function createTripsRouter({ db, config, transportFactory }) {
         let inviteSent = false;
         let inviteError = null;
 
-        if (!rawPassword || sendInvite) {
+        if (generateInvite) {
           const { token } = createUserInvitation(db, {
             userId: userRow.id,
             tripId,
@@ -625,6 +656,7 @@ export function createTripsRouter({ db, config, transportFactory }) {
         return res.status(201).json({
           member: formatMember(memberRow),
           user: formattedUser,
+          replacedGuest: Boolean(replaceGuestMemberId),
           inviteUrl,
           inviteSent,
           inviteError,

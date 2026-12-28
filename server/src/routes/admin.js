@@ -1,4 +1,5 @@
 import express from 'express';
+import { withTransaction } from '../db.js';
 import { requireAdmin, requireAuth } from '../middleware/auth.js';
 import {
   formatUser,
@@ -45,6 +46,29 @@ export function createAdminRouter({ db, config, transportFactory }) {
     });
   });
 
+  adminRouter.get('/guest-members', (_req, res) => {
+    const rows = db
+      .prepare(
+        `SELECT tm.id AS member_id, tm.trip_id, tm.display_name, tm.email,
+                t.name AS trip_name, t.currency
+         FROM trip_members tm
+         JOIN trips t ON t.id = tm.trip_id
+         WHERE tm.user_id IS NULL
+         ORDER BY t.updated_at DESC, t.id DESC, tm.display_name COLLATE NOCASE ASC`
+      )
+      .all();
+    res.json({
+      guests: rows.map((r) => ({
+        memberId: r.member_id,
+        tripId: r.trip_id,
+        tripName: r.trip_name,
+        currency: r.currency,
+        displayName: r.display_name,
+        email: r.email || '',
+      })),
+    });
+  });
+
   adminRouter.post(
     '/users',
     asyncHandler(async (req, res) => {
@@ -56,6 +80,39 @@ export function createAdminRouter({ db, config, transportFactory }) {
       const defaultAccess = req.body?.defaultAccess === 'read' ? 'read' : 'write';
       const sendInvite = Boolean(req.body?.sendInvite);
       const generateInvite = Boolean(req.body?.generateInvite) || sendInvite;
+      const finalDefaultAccess = role === 'admin' ? 'write' : defaultAccess;
+
+      // Normalize optional guestAssignments / replaceGuestMemberId shorthand
+      let rawAssignments = [];
+      if (Array.isArray(req.body?.guestAssignments)) {
+        rawAssignments = req.body.guestAssignments;
+      } else if (
+        req.body?.replaceGuestMemberId !== undefined &&
+        req.body?.replaceGuestMemberId !== null &&
+        String(req.body.replaceGuestMemberId).trim() !== ''
+      ) {
+        rawAssignments = [
+          {
+            memberId: req.body.replaceGuestMemberId,
+            accessLevel: req.body?.replaceGuestAccessLevel || finalDefaultAccess,
+          },
+        ];
+      }
+
+      const normalizedAssignments = [];
+      const seenMemberIds = new Set();
+      for (const item of rawAssignments) {
+        const memberId = parsePositiveInt(item?.memberId, 'guest member ID');
+        if (seenMemberIds.has(memberId)) continue;
+        seenMemberIds.add(memberId);
+        const accessLevel =
+          item?.accessLevel === 'write'
+            ? 'write'
+            : item?.accessLevel === 'read'
+            ? 'read'
+            : finalDefaultAccess;
+        normalizedAssignments.push({ memberId, accessLevel });
+      }
 
       if (!USERNAME_RE.test(username)) {
         throw httpError(
@@ -85,22 +142,64 @@ export function createAdminRouter({ db, config, transportFactory }) {
       }
 
       const passwordHash = rawPassword ? hashPassword(rawPassword) : generateUnusablePasswordHash();
-      const info = db
-        .prepare(
-          `INSERT INTO users (username, display_name, email, password_hash, role, default_access, is_active)
-           VALUES (?, ?, ?, ?, ?, ?, 1)`
-        )
-        .run(
-          username,
-          displayName,
-          email,
-          passwordHash,
-          role,
-          role === 'admin' ? 'write' : defaultAccess
+
+      const { created, assignedTrips } = withTransaction(db, () => {
+        const validatedGuests = [];
+        const seenTripIds = new Set();
+        for (const a of normalizedAssignments) {
+          const guestRow = db
+            .prepare(
+              `SELECT tm.*, t.name AS trip_name
+               FROM trip_members tm
+               JOIN trips t ON t.id = tm.trip_id
+               WHERE tm.id = ?`
+            )
+            .get(a.memberId);
+          if (!guestRow) {
+            throw httpError(404, 'Selected guest member not found');
+          }
+          if (guestRow.user_id !== null) {
+            throw httpError(409, 'Selected trip member is already linked to a user account');
+          }
+          if (seenTripIds.has(guestRow.trip_id)) {
+            throw httpError(400, 'Cannot assign more than one guest from the same trip to the same user');
+          }
+          seenTripIds.add(guestRow.trip_id);
+          validatedGuests.push({
+            memberId: guestRow.id,
+            tripId: guestRow.trip_id,
+            tripName: guestRow.trip_name,
+            previousDisplayName: guestRow.display_name,
+            accessLevel: role === 'admin' ? 'write' : a.accessLevel,
+          });
+        }
+
+        const info = db
+          .prepare(
+            `INSERT INTO users (username, display_name, email, password_hash, role, default_access, is_active)
+             VALUES (?, ?, ?, ?, ?, ?, 1)`
+          )
+          .run(username, displayName, email, passwordHash, role, finalDefaultAccess);
+        const userId = Number(info.lastInsertRowid);
+
+        const updateMember = db.prepare(
+          `UPDATE trip_members
+           SET user_id = ?, display_name = ?, email = ?, access_level = ?
+           WHERE id = ?`
         );
-      const created = db
-        .prepare('SELECT * FROM users WHERE id = ?')
-        .get(Number(info.lastInsertRowid));
+        const bumpTrip = db.prepare("UPDATE trips SET updated_at = datetime('now') WHERE id = ?");
+
+        for (const g of validatedGuests) {
+          updateMember.run(userId, displayName, email, g.accessLevel, g.memberId);
+          bumpTrip.run(g.tripId);
+        }
+
+        return {
+          created: db.prepare('SELECT * FROM users WHERE id = ?').get(userId),
+          assignedTrips: validatedGuests,
+        };
+      });
+
       const user = formatUser(created);
 
       let inviteUrl = null;
@@ -108,20 +207,30 @@ export function createAdminRouter({ db, config, transportFactory }) {
       let inviteError = null;
 
       if (generateInvite) {
+        const singleTrip = assignedTrips.length === 1 ? assignedTrips[0] : null;
         const { token } = createUserInvitation(db, {
           userId: created.id,
+          tripId: singleTrip ? singleTrip.tripId : null,
           email,
           invitedBy: req.user.id,
         });
         inviteUrl = `${resolveAppBaseUrl(db, req)}/?invite=${encodeURIComponent(token)}`;
         if (sendInvite && email) {
           try {
+            const tripNameLabel =
+              assignedTrips.length === 1
+                ? assignedTrips[0].tripName
+                : assignedTrips.length > 1
+                ? assignedTrips.map((t) => t.tripName).join(', ')
+                : null;
             const sent = await sendInvitationEmail({
               db,
               dataDir: config.dataDir,
               transportFactory,
               req,
               user,
+              tripName: tripNameLabel,
+              accessLevel: singleTrip ? singleTrip.accessLevel : null,
               inviterName: req.user.displayName,
               token,
             });
@@ -135,6 +244,7 @@ export function createAdminRouter({ db, config, transportFactory }) {
 
       res.status(201).json({
         user: { ...user, hasPendingInvite: Boolean(inviteUrl) },
+        assignedTrips,
         inviteUrl,
         inviteSent,
         inviteError,

@@ -243,18 +243,22 @@ export function AdminUsersView({ currentUser, onBack, notify }) {
           onClose={() => setShowAdd(false)}
           onSaved={(result) => {
             setShowAdd(false);
+            const replacedText =
+              result?.assignedTrips?.length > 0
+                ? ` & replaced guest in ${result.assignedTrips.map((t) => t.tripName).join(', ')}`
+                : '';
             if (result?.inviteUrl && !result.inviteSent) {
               setInviteModal({
                 name: result.user.displayName,
                 url: result.inviteUrl,
                 note: result.inviteError
-                  ? `User created! Email could not be sent (${result.inviteError}). Share this link directly:`
-                  : 'User created! Share this one-time invitation link (valid for 7 days):',
+                  ? `User created${replacedText}! Email could not be sent (${result.inviteError}). Share this link directly:`
+                  : `User created${replacedText}! Share this one-time invitation link (valid for 7 days):`,
               });
             } else if (result?.inviteSent) {
-              notify(`User created & invite sent to ${result.user.email}`);
+              notify(`User created${replacedText} & invite sent to ${result.user.email}`);
             } else {
-              notify('User created');
+              notify(`User created${replacedText}`);
             }
             loadUsers();
           }}
@@ -302,6 +306,13 @@ export function AdminUsersView({ currentUser, onBack, notify }) {
   );
 }
 
+function suggestUsernameFromName(name) {
+  return String(name || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '')
+    .slice(0, 32);
+}
+
 function UserFormModal({ user, isSelf, onClose, onSaved }) {
   const isEdit = Boolean(user);
   const [username, setUsername] = useState(user?.username || '');
@@ -313,8 +324,50 @@ function UserFormModal({ user, isSelf, onClose, onSaved }) {
   const [isActive, setIsActive] = useState(user ? user.isActive : true);
   const [sendInvite, setSendInvite] = useState(false);
   const [generateInvite, setGenerateInvite] = useState(false);
+  const [availableGuests, setAvailableGuests] = useState([]);
+  const [guestSelections, setGuestSelections] = useState({});
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (isEdit) return;
+    apiFetch('/api/admin/guest-members')
+      .then((d) => setAvailableGuests(d.guests || []))
+      .catch(() => {});
+  }, [isEdit]);
+
+  const selectedTripIds = new Set(
+    availableGuests
+      .filter((g) => Boolean(guestSelections[g.memberId]))
+      .map((g) => g.tripId)
+  );
+
+  function toggleGuest(guest) {
+    setGuestSelections((prev) => {
+      const next = { ...prev };
+      if (next[guest.memberId]) {
+        delete next[guest.memberId];
+        return next;
+      }
+      // Enforce 1 guest per trip
+      for (const g of availableGuests) {
+        if (g.tripId === guest.tripId && g.memberId !== guest.memberId) {
+          delete next[g.memberId];
+        }
+      }
+      next[guest.memberId] = role === 'admin' ? 'write' : defaultAccess;
+      return next;
+    });
+
+    if (!guestSelections[guest.memberId]) {
+      if (!displayName.trim()) setDisplayName(guest.displayName);
+      if (!username.trim()) {
+        const suggested = suggestUsernameFromName(guest.displayName);
+        if (suggested.length >= 2) setUsername(suggested);
+      }
+      if (!email.trim() && guest.email) setEmail(guest.email);
+    }
+  }
 
   async function handleSubmit(e) {
     e.preventDefault();
@@ -333,6 +386,10 @@ function UserFormModal({ user, isSelf, onClose, onSaved }) {
         if (password) body.password = password;
         data = await apiFetch(`/api/admin/users/${user.id}`, { method: 'PATCH', json: body });
       } else {
+        const guestAssignments = Object.entries(guestSelections).map(([memberId, accessLevel]) => ({
+          memberId: Number(memberId),
+          accessLevel: role === 'admin' ? 'write' : accessLevel,
+        }));
         data = await apiFetch('/api/admin/users', {
           method: 'POST',
           json: {
@@ -344,6 +401,7 @@ function UserFormModal({ user, isSelf, onClose, onSaved }) {
             defaultAccess,
             sendInvite,
             generateInvite: generateInvite || sendInvite,
+            guestAssignments,
           },
         });
       }
@@ -462,6 +520,62 @@ function UserFormModal({ user, isSelf, onClose, onSaved }) {
             </select>
           </div>
         </div>
+
+        {!isEdit && availableGuests.length > 0 && (
+          <div className="field" id="au-replace-guests-section">
+            <span className="field-label">Replace guest member in existing trip (optional)</span>
+            <div className="split-list">
+              {availableGuests.map((g) => {
+                const checked = Boolean(guestSelections[g.memberId]);
+                const tripTaken = !checked && selectedTripIds.has(g.tripId);
+                return (
+                  <div
+                    key={g.memberId}
+                    className="split-row"
+                    style={{ opacity: tripTaken ? 0.55 : 1, flexWrap: 'wrap' }}
+                  >
+                    <label style={{ cursor: tripTaken ? 'not-allowed' : 'pointer' }}>
+                      <input
+                        id={`au-guest-check-${g.memberId}`}
+                        type="checkbox"
+                        checked={checked}
+                        disabled={tripTaken}
+                        onChange={() => toggleGuest(g)}
+                      />
+                      <span style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <strong>{g.displayName}</strong>
+                        <span className="badge badge-neutral">{g.tripName}</span>
+                        {tripTaken && (
+                          <span style={{ fontSize: '0.74rem', color: 'var(--ink-faint)' }}>
+                            1 per trip
+                          </span>
+                        )}
+                      </span>
+                    </label>
+                    {checked && (
+                      <select
+                        id={`au-guest-access-${g.memberId}`}
+                        className="select"
+                        style={{ minHeight: 34, width: 'auto', padding: '4px 8px', fontSize: '0.82rem' }}
+                        value={role === 'admin' ? 'write' : guestSelections[g.memberId]}
+                        disabled={role === 'admin'}
+                        onChange={(e) =>
+                          setGuestSelections((prev) => ({ ...prev, [g.memberId]: e.target.value }))
+                        }
+                      >
+                        <option value="write">Write</option>
+                        <option value="read">Read Only</option>
+                      </select>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+            <span className="field-hint">
+              Replaces the guest row in-place so all past expenses, splits, pool deposits, and balances are kept.
+            </span>
+          </div>
+        )}
 
         {!isEdit && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>

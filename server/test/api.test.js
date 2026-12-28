@@ -550,6 +550,195 @@ describe('TripExpense API Integration', () => {
     assert.equal((await dianaClient.request('GET', `/api/auth/invite/${token}`)).status, 410);
   });
 
+  it('assigns and replaces existing trip guest members when creating new users without losing history', async () => {
+    // Add two guests to the trip: Sam (with transactions) and Mina (for trip-level replacement)
+    const samGuestRes = await adminClient.request('POST', `/api/trips/${tripId}/members`, {
+      json: { displayName: 'Sam Guest', email: 'sam@example.com' },
+    });
+    assert.equal(samGuestRes.status, 201);
+    const samMemberId = (await samGuestRes.json()).member.id;
+
+    const minaGuestRes = await adminClient.request('POST', `/api/trips/${tripId}/members`, {
+      json: { displayName: 'Mina Guest', email: 'mina@example.com' },
+    });
+    assert.equal(minaGuestRes.status, 201);
+    const minaMemberId = (await minaGuestRes.json()).member.id;
+
+    // Record a pool deposit, direct expense, and split involving Sam Guest
+    assert.equal(
+      (
+        await adminClient.request('POST', `/api/trips/${tripId}/pool`, {
+          json: { memberId: samMemberId, type: 'deposit', amountCents: 10000, note: 'Sam pool cash' },
+        })
+      ).status,
+      201
+    );
+    assert.equal(
+      (
+        await adminClient.request('POST', `/api/trips/${tripId}/expenses`, {
+          json: {
+            title: 'Sam Paid Taxi',
+            category: 'transport',
+            amountCents: 4000,
+            paidFromPool: false,
+            paidByMemberId: samMemberId,
+            splitType: 'equal',
+            splits: [{ memberId: samMemberId }, { memberId: minaMemberId }],
+          },
+        })
+      ).status,
+      201
+    );
+
+    const beforeBalances = await (
+      await adminClient.request('GET', `/api/trips/${tripId}/balances`)
+    ).json();
+    const samBefore = beforeBalances.members.find((m) => m.memberId === samMemberId);
+    const minaBefore = beforeBalances.members.find((m) => m.memberId === minaMemberId);
+    assert.equal(samBefore.poolNetDepositedCents, 10000);
+    assert.equal(samBefore.directPaidCents, 4000);
+    assert.equal(samBefore.totalShareCents, 2000);
+    assert.equal(samBefore.netBalanceCents, 12000);
+    assert.equal(minaBefore.totalShareCents, 2000);
+    assert.equal(minaBefore.netBalanceCents, -2000);
+
+    const membersBefore = await (
+      await adminClient.request('GET', `/api/trips/${tripId}/members`)
+    ).json();
+    const countBefore = membersBefore.members.length;
+
+    // Non-admin cannot list global guest members
+    assert.equal((await aliceClient.request('GET', '/api/admin/guest-members')).status, 403);
+
+    // Admin guest listing includes Sam Guest and Mina Guest
+    const guestsList = await (
+      await adminClient.request('GET', '/api/admin/guest-members')
+    ).json();
+    assert.ok(guestsList.guests.some((g) => g.memberId === samMemberId && g.tripId === tripId));
+    assert.ok(guestsList.guests.some((g) => g.memberId === minaMemberId && g.tripId === tripId));
+
+    // Rollback guard 1: two guests from the same trip -> 400, user not created
+    const dupTripRes = await adminClient.request('POST', '/api/admin/users', {
+      json: {
+        username: 'shouldnotexist1',
+        displayName: 'Nope 1',
+        password: 'Password123!',
+        guestAssignments: [
+          { memberId: samMemberId, accessLevel: 'write' },
+          { memberId: minaMemberId, accessLevel: 'read' },
+        ],
+      },
+    });
+    assert.equal(dupTripRes.status, 400);
+    assert.equal(
+      db.prepare('SELECT id FROM users WHERE username = ?').get('shouldnotexist1'),
+      undefined
+    );
+
+    // Rollback guard 2: already-linked member -> 409, user not created
+    const linkedRes = await adminClient.request('POST', '/api/admin/users', {
+      json: {
+        username: 'shouldnotexist2',
+        displayName: 'Nope 2',
+        password: 'Password123!',
+        guestAssignments: [{ memberId: aliceMemberId, accessLevel: 'write' }],
+      },
+    });
+    assert.equal(linkedRes.status, 409);
+    assert.equal(
+      db.prepare('SELECT id FROM users WHERE username = ?').get('shouldnotexist2'),
+      undefined
+    );
+
+    // Flow 1: Create user Sam via /api/admin/users replacing Sam Guest + send invite email
+    sentEmails = [];
+    const createSamRes = await adminClient.request('POST', '/api/admin/users', {
+      json: {
+        username: 'sam',
+        displayName: 'Sam Tan',
+        email: 'sam@example.com',
+        role: 'user',
+        defaultAccess: 'write',
+        sendInvite: true,
+        guestAssignments: [{ memberId: samMemberId, accessLevel: 'write' }],
+      },
+    });
+    assert.equal(createSamRes.status, 201);
+    const samCreated = await createSamRes.json();
+    assert.equal(samCreated.assignedTrips.length, 1);
+    assert.equal(samCreated.assignedTrips[0].memberId, samMemberId);
+    assert.equal(samCreated.inviteSent, true);
+    assert.equal(sentEmails.length, 1);
+    assert.ok(sentEmails[0].text.includes('Penang Food Trip'));
+
+    // Sam Guest is gone from unlinked guests list
+    const guestsAfterSam = await (
+      await adminClient.request('GET', '/api/admin/guest-members')
+    ).json();
+    assert.equal(
+      guestsAfterSam.guests.some((g) => g.memberId === samMemberId),
+      false
+    );
+
+    // Sam accepts invite, accesses the trip, and keeps exact same memberId & balances
+    const samToken = new URL(samCreated.inviteUrl).searchParams.get('invite');
+    const samClient = new HttpClient(baseUrl);
+    assert.equal(
+      (
+        await samClient.request('POST', `/api/auth/invite/${samToken}/accept`, {
+          json: { password: 'SamSecurePassword2026!' },
+        })
+      ).status,
+      200
+    );
+    const samTrips = await (await samClient.request('GET', '/api/trips')).json();
+    assert.equal(samTrips.trips.length, 1);
+    assert.equal(samTrips.trips[0].id, tripId);
+    assert.equal(samTrips.trips[0].myAccessLevel, 'write');
+
+    // Flow 2: Replace Mina Guest directly from trip members endpoint with createAccount: true
+    const createMinaRes = await adminClient.request('POST', `/api/trips/${tripId}/members`, {
+      json: {
+        createAccount: true,
+        replaceGuestMemberId: minaMemberId,
+        username: 'mina',
+        displayName: 'Mina Ong',
+        email: 'mina@example.com',
+        accessLevel: 'read',
+        sendInvite: true,
+      },
+    });
+    assert.equal(createMinaRes.status, 201);
+    const minaCreated = await createMinaRes.json();
+    assert.equal(minaCreated.replacedGuest, true);
+    assert.equal(minaCreated.member.id, minaMemberId);
+    assert.equal(minaCreated.member.username, 'mina');
+    assert.equal(minaCreated.member.accessLevel, 'read');
+    assert.equal(minaCreated.inviteSent, true);
+    assert.equal(sentEmails.length, 2);
+
+    // Member count unchanged and exact historical balances preserved!
+    const membersAfter = await (
+      await adminClient.request('GET', `/api/trips/${tripId}/members`)
+    ).json();
+    assert.equal(membersAfter.members.length, countBefore);
+    const samMemberRow = membersAfter.members.find((m) => m.id === samMemberId);
+    assert.equal(samMemberRow.userId, samCreated.user.id);
+    assert.equal(samMemberRow.username, 'sam');
+    assert.equal(samMemberRow.accessLevel, 'write');
+
+    const afterBalances = await (
+      await adminClient.request('GET', `/api/trips/${tripId}/balances`)
+    ).json();
+    const samAfter = afterBalances.members.find((m) => m.memberId === samMemberId);
+    const minaAfter = afterBalances.members.find((m) => m.memberId === minaMemberId);
+    assert.equal(samAfter.netBalanceCents, samBefore.netBalanceCents);
+    assert.equal(samAfter.poolNetDepositedCents, samBefore.poolNetDepositedCents);
+    assert.equal(samAfter.directPaidCents, samBefore.directPaidCents);
+    assert.equal(samAfter.totalShareCents, samBefore.totalShareCents);
+    assert.equal(minaAfter.netBalanceCents, minaBefore.netBalanceCents);
+  });
+
   it('prevents deleting referenced members, allows deleting unreferenced guest, and cascades trip delete cleanly', async () => {
     // Alice is referenced by deposit/expenses -> 409
     assert.equal(
