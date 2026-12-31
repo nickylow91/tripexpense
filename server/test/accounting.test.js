@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import {
   AccountingError,
   calculateTripBalances,
+  computeMultiCurrencySplits,
   computeSplits,
   convertToBaseCents,
   rescaleExactSplits,
@@ -435,5 +436,111 @@ describe('convertToBaseCents & rescaleExactSplits', () => {
       rescaled.reduce((s, x) => s + x.amountCents, 0),
       6000
     );
+  });
+});
+
+describe('computeMultiCurrencySplits', () => {
+  it('validates exact splits in original currency and converts proportionally to base cents', () => {
+    // Example: Trip in JPY, expense MYR 100.00 (10000 cents) -> JPY 3500.00 (350000 cents)
+    const splits = computeMultiCurrencySplits({
+      amountCents: 350000,
+      originalAmountCents: 10000,
+      splitType: 'exact',
+      splitCurrency: 'original',
+      splits: [
+        { memberId: 1, originalAmountCents: 3000 },
+        { memberId: 2, originalAmountCents: 7000 },
+      ],
+    });
+    assert.deepEqual(splits, [
+      { memberId: 1, amountCents: 105000, originalAmountCents: 3000, shareWeight: 1 },
+      { memberId: 2, amountCents: 245000, originalAmountCents: 7000, shareWeight: 1 },
+    ]);
+
+    // Tricky 3-way rounding & exact sum equality in both currencies
+    const threeWay = computeMultiCurrencySplits({
+      amountCents: 1000,
+      originalAmountCents: 10000,
+      splitType: 'exact',
+      splitCurrency: 'original',
+      splits: [
+        { memberId: 1, originalAmountCents: 3334 },
+        { memberId: 2, originalAmountCents: 3333 },
+        { memberId: 3, originalAmountCents: 3333 },
+      ],
+    });
+    assert.equal(threeWay.reduce((s, x) => s + x.originalAmountCents, 0), 10000);
+    assert.equal(threeWay.reduce((s, x) => s + x.amountCents, 0), 1000);
+
+    // Zero-cent member stays strictly at zero in both currencies
+    const withZero = computeMultiCurrencySplits({
+      amountCents: 350000,
+      originalAmountCents: 10000,
+      splitType: 'exact',
+      splitCurrency: 'original',
+      splits: [
+        { memberId: 1, originalAmountCents: 10000 },
+        { memberId: 2, originalAmountCents: 0 },
+      ],
+    });
+    assert.deepEqual(withZero, [
+      { memberId: 1, amountCents: 350000, originalAmountCents: 10000, shareWeight: 1 },
+      { memberId: 2, amountCents: 0, originalAmountCents: 0, shareWeight: 1 },
+    ]);
+  });
+
+  it('throws AccountingError when original exact splits do not match original total', () => {
+    assert.throws(
+      () =>
+        computeMultiCurrencySplits({
+          amountCents: 350000,
+          originalAmountCents: 10000,
+          splitType: 'exact',
+          splitCurrency: 'original',
+          splits: [
+            { memberId: 1, originalAmountCents: 3000 },
+            { memberId: 2, originalAmountCents: 6000 },
+          ],
+        }),
+      AccountingError
+    );
+  });
+
+  it('supports equal, shares, and legacy base-currency exact splits', () => {
+    const eq = computeMultiCurrencySplits({
+      amountCents: 1000,
+      originalAmountCents: 10000,
+      splitType: 'equal',
+      splits: [{ memberId: 1 }, { memberId: 2 }, { memberId: 3 }],
+    });
+    assert.equal(eq.reduce((s, x) => s + x.amountCents, 0), 1000);
+    assert.equal(eq.reduce((s, x) => s + x.originalAmountCents, 0), 10000);
+
+    const sh = computeMultiCurrencySplits({
+      amountCents: 1000,
+      originalAmountCents: 300,
+      splitType: 'shares',
+      splits: [
+        { memberId: 1, shareWeight: 1 },
+        { memberId: 2, shareWeight: 2 },
+      ],
+    });
+    assert.equal(sh.reduce((s, x) => s + x.amountCents, 0), 1000);
+    assert.equal(sh.reduce((s, x) => s + x.originalAmountCents, 0), 300);
+
+    const baseExact = computeMultiCurrencySplits({
+      amountCents: 1000,
+      originalAmountCents: 200,
+      splitType: 'exact',
+      splitCurrency: 'base',
+      splits: [
+        { memberId: 1, amountCents: 250 },
+        { memberId: 2, amountCents: 750 },
+      ],
+    });
+    assert.deepEqual(baseExact, [
+      { memberId: 1, amountCents: 250, originalAmountCents: 50, shareWeight: 1 },
+      { memberId: 2, amountCents: 750, originalAmountCents: 150, shareWeight: 1 },
+    ]);
   });
 });

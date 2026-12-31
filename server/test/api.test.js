@@ -739,6 +739,84 @@ describe('TripExpense API Integration', () => {
     assert.equal(setDavid.status, 200);
   });
 
+  it('supports exact splits entered in foreign currency, editing, and rate recalculation', async () => {
+    // Save fixed rate 1 USD = 4.00 MYR
+    assert.equal(
+      (
+        await aliceClient.request('PUT', `/api/trips/${tripId}/rates/USD`, {
+          json: { rateToBase: 4.0, note: 'Test USD rate' },
+        })
+      ).status,
+      200
+    );
+
+    // Create USD 100.00 expense split exactly USD 25.00 / USD 75.00 in original currency
+    const createRes = await aliceClient.request('POST', `/api/trips/${tripId}/expenses`, {
+      json: {
+        title: 'USD Duty Free',
+        category: 'shopping',
+        originalCurrency: 'USD',
+        originalAmountCents: 10000,
+        paidFromPool: false,
+        paidByMemberId: aliceMemberId,
+        splitType: 'exact',
+        splitCurrency: 'original',
+        splits: [
+          { memberId: aliceMemberId, originalAmountCents: 2500 },
+          { memberId: bobMemberId, originalAmountCents: 7500 },
+        ],
+      },
+    });
+    assert.equal(createRes.status, 201);
+    const created = (await createRes.json()).expense;
+    assert.equal(created.amountCents, 40000);
+    const aliceSplit = created.splits.find((s) => s.memberId === aliceMemberId);
+    const bobSplit = created.splits.find((s) => s.memberId === bobMemberId);
+    assert.equal(aliceSplit.originalAmountCents, 2500);
+    assert.equal(aliceSplit.amountCents, 10000);
+    assert.equal(bobSplit.originalAmountCents, 7500);
+    assert.equal(bobSplit.amountCents, 30000);
+
+    // Edit expense split in original currency to USD 40.00 / USD 60.00 (without explicit splitCurrency -> inferred)
+    const editRes = await aliceClient.request('PUT', `/api/trips/${tripId}/expenses/${created.id}`, {
+      json: {
+        title: 'USD Duty Free',
+        category: 'shopping',
+        originalCurrency: 'USD',
+        originalAmountCents: 10000,
+        exchangeRate: 4.0,
+        paidFromPool: false,
+        paidByMemberId: aliceMemberId,
+        splitType: 'exact',
+        splits: [
+          { memberId: aliceMemberId, originalAmountCents: 4000 },
+          { memberId: bobMemberId, originalAmountCents: 6000 },
+        ],
+      },
+    });
+    assert.equal(editRes.status, 200);
+    const edited = (await editRes.json()).expense;
+    assert.equal(edited.splits.find((s) => s.memberId === aliceMemberId).originalAmountCents, 4000);
+    assert.equal(edited.splits.find((s) => s.memberId === bobMemberId).amountCents, 24000);
+
+    // Recalculate USD rate to 4.50 -> preserves USD 40/60 exact splits while updating MYR to 180/270
+    const recalcRes = await aliceClient.request('PUT', `/api/trips/${tripId}/rates/USD`, {
+      json: { rateToBase: 4.5, recalculateExisting: true },
+    });
+    assert.equal(recalcRes.status, 200);
+    assert.equal((await recalcRes.json()).recalculatedCount, 1);
+
+    const listAfter = await (await bobClient.request('GET', `/api/trips/${tripId}/expenses`)).json();
+    const afterExp = listAfter.expenses.find((e) => e.id === created.id);
+    assert.equal(afterExp.amountCents, 45000);
+    const afterAlice = afterExp.splits.find((s) => s.memberId === aliceMemberId);
+    const afterBob = afterExp.splits.find((s) => s.memberId === bobMemberId);
+    assert.equal(afterAlice.originalAmountCents, 4000);
+    assert.equal(afterAlice.amountCents, 18000);
+    assert.equal(afterBob.originalAmountCents, 6000);
+    assert.equal(afterBob.amountCents, 27000);
+  });
+
   it('prevents deleting referenced members, allows deleting unreferenced guest, and cascades trip delete cleanly', async () => {
     // Alice is referenced by deposit/expenses -> 409
     assert.equal(

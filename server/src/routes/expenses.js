@@ -1,7 +1,12 @@
 import express from 'express';
 import { withTransaction } from '../db.js';
 import { requireAuth, requireTripAccess } from '../middleware/auth.js';
-import { AccountingError, computeSplits, convertToBaseCents } from '../services/accounting.js';
+import {
+  AccountingError,
+  computeMultiCurrencySplits,
+  convertToBaseCents,
+  rescaleExactSplits,
+} from '../services/accounting.js';
 import { deleteReceiptFile, validateAndSaveReceipt } from '../services/uploads.js';
 import {
   asyncHandler,
@@ -30,14 +35,24 @@ const VALID_CATEGORIES = new Set([
 const CURRENCY_RE = /^[A-Z0-9]{2,8}$/;
 
 function formatExpense(row, splits, memberMap, tripCurrency) {
+  const originalCurrency = row.original_currency || tripCurrency;
+  const originalTotalCents = row.original_amount_cents ?? row.amount_cents;
+  const isForeign = originalCurrency !== tripCurrency;
+
+  let fallbackOrigByMember = null;
+  if (isForeign && splits.some((s) => s.original_amount_cents === null || s.original_amount_cents === undefined)) {
+    const rescaled = rescaleExactSplits(splits, originalTotalCents);
+    fallbackOrigByMember = new Map(rescaled.map((s) => [s.memberId, s.amountCents]));
+  }
+
   return {
     id: row.id,
     tripId: row.trip_id,
     title: row.title,
     category: row.category,
     amountCents: row.amount_cents,
-    originalCurrency: row.original_currency || tripCurrency,
-    originalAmountCents: row.original_amount_cents ?? row.amount_cents,
+    originalCurrency,
+    originalAmountCents: originalTotalCents,
     exchangeRate: Number(row.exchange_rate ?? 1),
     spentAt: row.spent_at,
     paidFromPool: Boolean(row.paid_from_pool),
@@ -50,12 +65,21 @@ function formatExpense(row, splits, memberMap, tripCurrency) {
     createdBy: row.created_by,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
-    splits: splits.map((s) => ({
-      memberId: s.member_id,
-      displayName: memberMap.get(s.member_id) || 'Unknown',
-      amountCents: s.amount_cents,
-      shareWeight: s.share_weight,
-    })),
+    splits: splits.map((s) => {
+      const hasStoredOrig = s.original_amount_cents !== null && s.original_amount_cents !== undefined;
+      const origSplitCents = hasStoredOrig
+        ? s.original_amount_cents
+        : isForeign
+        ? fallbackOrigByMember?.get(s.member_id) ?? s.amount_cents
+        : s.amount_cents;
+      return {
+        memberId: s.member_id,
+        displayName: memberMap.get(s.member_id) || 'Unknown',
+        amountCents: s.amount_cents,
+        originalAmountCents: origSplitCents,
+        shareWeight: s.share_weight,
+      };
+    }),
   };
 }
 
@@ -148,9 +172,23 @@ function normalizeExpensePayload(db, trip, body) {
     }
   }
 
+  const rawSplitCurrency = String(body?.splitCurrency || '').trim().toLowerCase();
+  const inferredOriginal =
+    originalCurrency !== baseCurrency &&
+    splitType === 'exact' &&
+    rawSplitCurrency !== 'base' &&
+    rawSplits.every((s) => s?.originalAmountCents !== undefined && s?.amountCents === undefined);
+  const splitCurrency = rawSplitCurrency === 'original' || inferredOriginal ? 'original' : 'base';
+
   let computedSplits;
   try {
-    computedSplits = computeSplits({ amountCents, splitType, splits: rawSplits });
+    computedSplits = computeMultiCurrencySplits({
+      amountCents,
+      originalAmountCents,
+      splitType,
+      splits: rawSplits,
+      splitCurrency,
+    });
   } catch (err) {
     if (err instanceof AccountingError) {
       throw httpError(err.status, err.message);
@@ -299,11 +337,11 @@ export function createExpensesRouter({ db, config, uploader }) {
             );
           const id = Number(info.lastInsertRowid);
           const insertSplit = db.prepare(
-            `INSERT INTO expense_splits (expense_id, member_id, amount_cents, share_weight)
-             VALUES (?, ?, ?, ?)`
+            `INSERT INTO expense_splits (expense_id, member_id, amount_cents, original_amount_cents, share_weight)
+             VALUES (?, ?, ?, ?, ?)`
           );
           for (const s of payload.computedSplits) {
-            insertSplit.run(id, s.memberId, s.amountCents, s.shareWeight);
+            insertSplit.run(id, s.memberId, s.amountCents, s.originalAmountCents, s.shareWeight);
           }
           db.prepare("UPDATE trips SET updated_at = datetime('now') WHERE id = ?").run(tripId);
           return id;
@@ -396,11 +434,17 @@ export function createExpensesRouter({ db, config, uploader }) {
           );
           db.prepare('DELETE FROM expense_splits WHERE expense_id = ?').run(expenseId);
           const insertSplit = db.prepare(
-            `INSERT INTO expense_splits (expense_id, member_id, amount_cents, share_weight)
-             VALUES (?, ?, ?, ?)`
+            `INSERT INTO expense_splits (expense_id, member_id, amount_cents, original_amount_cents, share_weight)
+             VALUES (?, ?, ?, ?, ?)`
           );
           for (const s of payload.computedSplits) {
-            insertSplit.run(expenseId, s.memberId, s.amountCents, s.shareWeight);
+            insertSplit.run(
+              expenseId,
+              s.memberId,
+              s.amountCents,
+              s.originalAmountCents,
+              s.shareWeight
+            );
           }
           db.prepare("UPDATE trips SET updated_at = datetime('now') WHERE id = ?").run(tripId);
         });

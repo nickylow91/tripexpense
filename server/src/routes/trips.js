@@ -3,7 +3,7 @@ import { withTransaction } from '../db.js';
 import { requireAuth, requireTripAccess } from '../middleware/auth.js';
 import {
   AccountingError,
-  computeSplits,
+  computeMultiCurrencySplits,
   convertToBaseCents,
   rescaleExactSplits,
 } from '../services/accounting.js';
@@ -450,8 +450,8 @@ export function createTripsRouter({ db, config }) {
           );
           const deleteSplits = db.prepare('DELETE FROM expense_splits WHERE expense_id = ?');
           const insertSplit = db.prepare(
-            `INSERT INTO expense_splits (expense_id, member_id, amount_cents, share_weight)
-             VALUES (?, ?, ?, ?)`
+            `INSERT INTO expense_splits (expense_id, member_id, amount_cents, original_amount_cents, share_weight)
+             VALUES (?, ?, ?, ?, ?)`
           );
 
           for (const exp of matching) {
@@ -469,14 +469,16 @@ export function createTripsRouter({ db, config }) {
 
             let newSplits;
             if (exp.split_type === 'equal') {
-              newSplits = computeSplits({
+              newSplits = computeMultiCurrencySplits({
                 amountCents: nextBaseCents,
+                originalAmountCents: origCents,
                 splitType: 'equal',
                 splits: existingSplits.map((s) => ({ memberId: s.member_id })),
               });
             } else if (exp.split_type === 'shares') {
-              newSplits = computeSplits({
+              newSplits = computeMultiCurrencySplits({
                 amountCents: nextBaseCents,
+                originalAmountCents: origCents,
                 splitType: 'shares',
                 splits: existingSplits.map((s) => ({
                   memberId: s.member_id,
@@ -484,13 +486,44 @@ export function createTripsRouter({ db, config }) {
                 })),
               });
             } else {
-              newSplits = rescaleExactSplits(existingSplits, nextBaseCents);
+              const allHaveOrig =
+                existingSplits.length > 0 &&
+                existingSplits.every(
+                  (s) =>
+                    s.original_amount_cents !== null &&
+                    s.original_amount_cents !== undefined
+                );
+              const origSum = allHaveOrig
+                ? existingSplits.reduce((sum, s) => sum + Number(s.original_amount_cents), 0)
+                : -1;
+              if (allHaveOrig && origSum === origCents) {
+                newSplits = computeMultiCurrencySplits({
+                  amountCents: nextBaseCents,
+                  originalAmountCents: origCents,
+                  splitType: 'exact',
+                  splitCurrency: 'original',
+                  splits: existingSplits.map((s) => ({
+                    memberId: s.member_id,
+                    originalAmountCents: Number(s.original_amount_cents),
+                  })),
+                });
+              } else {
+                const rescaledBase = rescaleExactSplits(existingSplits, nextBaseCents);
+                const rescaledOrig = rescaleExactSplits(existingSplits, origCents);
+                const origByMember = new Map(rescaledOrig.map((s) => [s.memberId, s.amountCents]));
+                newSplits = rescaledBase.map((s) => ({
+                  memberId: s.memberId,
+                  amountCents: s.amountCents,
+                  originalAmountCents: origByMember.get(s.memberId) ?? 0,
+                  shareWeight: 1,
+                }));
+              }
             }
 
             updateExp.run(nextBaseCents, rateToBase, exp.id);
             deleteSplits.run(exp.id);
             for (const s of newSplits) {
-              insertSplit.run(exp.id, s.memberId, s.amountCents, s.shareWeight);
+              insertSplit.run(exp.id, s.memberId, s.amountCents, s.originalAmountCents, s.shareWeight);
             }
             recalculatedCount += 1;
           }

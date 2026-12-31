@@ -516,26 +516,46 @@ export function ExpensesTab({
           )}
 
           <div className="field" style={{ marginBottom: 14 }}>
-            <span className="field-label">Split breakdown ({trip.currency})</span>
+            <span className="field-label">
+              {selectedExpense.originalCurrency &&
+              selectedExpense.originalCurrency !== trip.currency
+                ? 'Split breakdown'
+                : `Split breakdown (${trip.currency})`}
+            </span>
             <div className="list-card" style={{ boxShadow: 'none' }}>
-              {selectedExpense.splits.map((s) => (
-                <div key={s.memberId} className="list-row" style={{ padding: '10px 13px' }}>
-                  <div className="row-main">
-                    <div className="row-title" style={{ fontSize: '0.92rem' }}>
-                      {s.displayName}
-                      {selectedExpense.splitType === 'shares' && (
-                        <span style={{ color: 'var(--ink-faint)', fontWeight: 400 }}>
-                          {' '}
-                          ({s.shareWeight} {Number(s.shareWeight) === 1 ? 'share' : 'shares'})
-                        </span>
+              {selectedExpense.splits.map((s) => {
+                const isForeignExp =
+                  selectedExpense.originalCurrency &&
+                  selectedExpense.originalCurrency !== trip.currency;
+                return (
+                  <div key={s.memberId} className="list-row" style={{ padding: '10px 13px' }}>
+                    <div className="row-main">
+                      <div className="row-title" style={{ fontSize: '0.92rem' }}>
+                        {s.displayName}
+                        {selectedExpense.splitType === 'shares' && (
+                          <span style={{ color: 'var(--ink-faint)', fontWeight: 400 }}>
+                            {' '}
+                            ({s.shareWeight} {Number(s.shareWeight) === 1 ? 'share' : 'shares'})
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="row-right">
+                      <div className="amount" style={{ fontSize: '0.92rem' }}>
+                        {formatMoney(s.amountCents, trip.currency)}
+                      </div>
+                      {isForeignExp && (
+                        <div className="orig-amount-sub">
+                          {formatMoney(
+                            s.originalAmountCents ?? s.amountCents,
+                            selectedExpense.originalCurrency
+                          )}
+                        </div>
                       )}
                     </div>
                   </div>
-                  <div className="amount" style={{ fontSize: '0.92rem' }}>
-                    {formatMoney(s.amountCents, trip.currency)}
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
 
@@ -604,6 +624,48 @@ export function ExpensesTab({
   );
 }
 
+function distributeEqual(totalCents, ids) {
+  const out = {};
+  if (totalCents <= 0 || ids.length === 0) return out;
+  const sorted = [...ids].sort((a, b) => a - b);
+  const base = Math.floor(totalCents / sorted.length);
+  let rem = totalCents % sorted.length;
+  for (const id of sorted) {
+    out[id] = base + (rem > 0 ? 1 : 0);
+    if (rem > 0) rem -= 1;
+  }
+  return out;
+}
+
+function distributeProportional(targetTotalCents, items) {
+  const out = {};
+  if (targetTotalCents <= 0 || items.length === 0) return out;
+  const positives = items.filter((item) => item.weight > 0);
+  if (positives.length === 0) {
+    return distributeEqual(
+      targetTotalCents,
+      items.map((item) => item.id)
+    );
+  }
+  const totalW = positives.reduce((s, item) => s + item.weight, 0);
+  const pre = positives.map(({ id, weight }) => {
+    const ex = (targetTotalCents * weight) / totalW;
+    return { id, c: Math.floor(ex), f: ex - Math.floor(ex) };
+  });
+  let rem = targetTotalCents - pre.reduce((s, p) => s + p.c, 0);
+  const order = [...pre].sort((a, b) => {
+    if (Math.abs(b.f - a.f) > 1e-12) return b.f - a.f;
+    return a.id - b.id;
+  });
+  for (let i = 0; i < order.length && rem > 0; i += 1) {
+    order[i].c += 1;
+    rem -= 1;
+  }
+  for (const item of items) out[item.id] = 0;
+  for (const p of pre) out[p.id] = p.c;
+  return out;
+}
+
 function ExpenseFormModal({ trip, members, exchangeRates = [], expense, onClose, onSaved }) {
   const isEdit = Boolean(expense);
   const rateMap = useMemo(() => {
@@ -623,6 +685,7 @@ function ExpenseFormModal({ trip, members, exchangeRates = [], expense, onClose,
   const [originalCurrency, setOriginalCurrency] = useState(
     expense?.originalCurrency || trip.currency
   );
+  const [splitCurrency, setSplitCurrency] = useState('original');
   const [amountStr, setAmountStr] = useState(
     expense ? centsToInput(expense.originalAmountCents ?? expense.amountCents) : ''
   );
@@ -655,7 +718,9 @@ function ExpenseFormModal({ trip, members, exchangeRates = [], expense, onClose,
   const [exactInputs, setExactInputs] = useState(() => {
     const map = {};
     if (expense && expense.splitType === 'exact') {
-      for (const s of expense.splits) map[s.memberId] = centsToInput(s.amountCents);
+      for (const s of expense.splits) {
+        map[s.memberId] = centsToInput(s.originalAmountCents ?? s.amountCents);
+      }
     }
     return map;
   });
@@ -686,12 +751,18 @@ function ExpenseFormModal({ trip, members, exchangeRates = [], expense, onClose,
       : 0
     : originalAmountCents;
 
+  const useOriginalExact = isForeign && splitCurrency === 'original';
+  const activeSplitCurrency = useOriginalExact ? originalCurrency : trip.currency;
+  const activeSplitTotalCents = useOriginalExact ? originalAmountCents : amountCents;
+
   function handleCurrencyChange(nextCur) {
     setOriginalCurrency(nextCur);
     if (nextCur === trip.currency) {
       setExchangeRateStr('');
       setSaveAsTripRate(false);
+      setSplitCurrency('original');
     } else {
+      setSplitCurrency('original');
       const fixed = rateMap.get(nextCur);
       if (fixed) {
         setExchangeRateStr(formatRate(fixed));
@@ -703,49 +774,129 @@ function ExpenseFormModal({ trip, members, exchangeRates = [], expense, onClose,
     }
   }
 
-  const previewByMember = useMemo(() => {
-    const out = {};
-    if (amountCents <= 0 || selectedIds.length === 0) return out;
-    if (splitType === 'equal') {
-      const sorted = [...selectedIds].sort((a, b) => a - b);
-      const base = Math.floor(amountCents / sorted.length);
-      let rem = amountCents % sorted.length;
-      for (const id of sorted) {
-        out[id] = base + (rem > 0 ? 1 : 0);
-        if (rem > 0) rem -= 1;
-      }
-    } else if (splitType === 'exact') {
-      for (const id of selectedIds) {
-        out[id] = parseNonNegativeToCents(exactInputs[id]) ?? 0;
-      }
-    } else {
-      let totalW = 0;
-      const items = selectedIds.map((id) => {
-        const w = Math.max(0, Number(shareInputs[id]) || 0);
-        totalW += w;
-        return { id, w };
-      });
-      if (totalW > 0) {
-        const pre = items.map(({ id, w }) => {
-          const ex = (amountCents * w) / totalW;
-          return { id, c: Math.floor(ex), f: ex - Math.floor(ex) };
-        });
-        let rem = amountCents - pre.reduce((s, p) => s + p.c, 0);
-        const order = [...pre].sort((a, b) => b.f - a.f || a.id - b.id);
-        for (let i = 0; i < order.length && rem > 0; i += 1) {
-          order[i].c += 1;
-          rem -= 1;
+  function handleSplitCurrencyChange(nextMode) {
+    if (nextMode === splitCurrency) return;
+    if (splitType === 'exact' && effectiveRate > 0) {
+      const hasFilled = selectedIds.some(
+        (id) => String(exactInputs[id] ?? '').trim() !== ''
+      );
+      if (hasFilled) {
+        const fromTotal = splitCurrency === 'original' ? originalAmountCents : amountCents;
+        const toTotal = nextMode === 'original' ? originalAmountCents : amountCents;
+        const parsedEntries = selectedIds.map((id) => ({
+          id,
+          cents: parseNonNegativeToCents(exactInputs[id]) ?? 0,
+        }));
+        const currentSum = parsedEntries.reduce((s, item) => s + item.cents, 0);
+        const nextInputs = { ...exactInputs };
+        if (fromTotal > 0 && currentSum === fromTotal && toTotal > 0) {
+          const converted = distributeProportional(
+            toTotal,
+            parsedEntries.map((item) => ({ id: item.id, weight: item.cents }))
+          );
+          for (const item of parsedEntries) {
+            nextInputs[item.id] = centsToInput(converted[item.id] ?? 0);
+          }
+        } else {
+          for (const item of parsedEntries) {
+            if (String(exactInputs[item.id] ?? '').trim() === '') continue;
+            const convertedCents =
+              nextMode === 'base'
+                ? Math.round(item.cents * effectiveRate)
+                : Math.round(item.cents / effectiveRate);
+            nextInputs[item.id] = centsToInput(convertedCents);
+          }
         }
-        for (const p of pre) out[p.id] = p.c;
+        setExactInputs(nextInputs);
       }
     }
-    return out;
-  }, [amountCents, selectedIds, splitType, exactInputs, shareInputs]);
+    setSplitCurrency(nextMode);
+  }
+
+  const { originalPreviewByMember, basePreviewByMember } = useMemo(() => {
+    if (selectedIds.length === 0) {
+      return { originalPreviewByMember: {}, basePreviewByMember: {} };
+    }
+    if (splitType === 'equal') {
+      return {
+        originalPreviewByMember: distributeEqual(originalAmountCents, selectedIds),
+        basePreviewByMember: distributeEqual(amountCents, selectedIds),
+      };
+    }
+    if (splitType === 'shares') {
+      const shareItems = selectedIds.map((id) => ({
+        id,
+        weight: Math.max(0, Number(shareInputs[id]) || 0),
+      }));
+      const totalW = shareItems.reduce((s, item) => s + item.weight, 0);
+      if (totalW <= 0) {
+        return { originalPreviewByMember: {}, basePreviewByMember: {} };
+      }
+      return {
+        originalPreviewByMember: distributeProportional(originalAmountCents, shareItems),
+        basePreviewByMember: distributeProportional(amountCents, shareItems),
+      };
+    }
+
+    // Exact mode
+    const parsedEntries = selectedIds.map((id) => ({
+      id,
+      cents: parseNonNegativeToCents(exactInputs[id]) ?? 0,
+    }));
+    const enteredMap = {};
+    let enteredSum = 0;
+    for (const item of parsedEntries) {
+      enteredMap[item.id] = item.cents;
+      enteredSum += item.cents;
+    }
+
+    if (!isForeign) {
+      return { originalPreviewByMember: enteredMap, basePreviewByMember: enteredMap };
+    }
+
+    if (splitCurrency === 'original') {
+      let baseMap = {};
+      if (originalAmountCents > 0 && enteredSum === originalAmountCents && amountCents > 0) {
+        baseMap = distributeProportional(
+          amountCents,
+          parsedEntries.map((item) => ({ id: item.id, weight: item.cents }))
+        );
+      } else if (effectiveRate > 0) {
+        for (const item of parsedEntries) {
+          baseMap[item.id] = Math.round(item.cents * effectiveRate);
+        }
+      }
+      return { originalPreviewByMember: enteredMap, basePreviewByMember: baseMap };
+    }
+
+    let origMap = {};
+    if (amountCents > 0 && enteredSum === amountCents && originalAmountCents > 0) {
+      origMap = distributeProportional(
+        originalAmountCents,
+        parsedEntries.map((item) => ({ id: item.id, weight: item.cents }))
+      );
+    } else if (effectiveRate > 0) {
+      for (const item of parsedEntries) {
+        origMap[item.id] = Math.round(item.cents / effectiveRate);
+      }
+    }
+    return { originalPreviewByMember: origMap, basePreviewByMember: enteredMap };
+  }, [
+    originalAmountCents,
+    amountCents,
+    selectedIds,
+    splitType,
+    splitCurrency,
+    isForeign,
+    effectiveRate,
+    exactInputs,
+    shareInputs,
+  ]);
 
   const exactSumCents =
     splitType === 'exact'
       ? selectedIds.reduce((s, id) => s + (parseNonNegativeToCents(exactInputs[id]) ?? 0), 0)
-      : amountCents;
+      : activeSplitTotalCents;
 
   function toggleMember(memberId) {
     setSelectedIds((prev) =>
@@ -774,11 +925,14 @@ function ExpenseFormModal({ trip, members, exchangeRates = [], expense, onClose,
     }
 
     let splitsPayload;
+    let payloadSplitCurrency = 'base';
     if (splitType === 'equal') {
       splitsPayload = selectedIds.map((memberId) => ({ memberId }));
     } else if (splitType === 'exact') {
       splitsPayload = [];
       let sum = 0;
+      const submitInOriginal = isForeign && splitCurrency === 'original';
+      payloadSplitCurrency = submitInOriginal ? 'original' : 'base';
       for (const memberId of selectedIds) {
         const c = parseNonNegativeToCents(exactInputs[memberId]);
         if (c === null) {
@@ -786,13 +940,17 @@ function ExpenseFormModal({ trip, members, exchangeRates = [], expense, onClose,
           return;
         }
         sum += c;
-        splitsPayload.push({ memberId, amountCents: c });
+        splitsPayload.push(
+          submitInOriginal ? { memberId, originalAmountCents: c } : { memberId, amountCents: c }
+        );
       }
-      if (sum !== amountCents) {
+      const expectedTotal = submitInOriginal ? originalAmountCents : amountCents;
+      const expectedCurrency = submitInOriginal ? originalCurrency : trip.currency;
+      if (sum !== expectedTotal) {
         setError(
-          `Exact splits total ${formatMoney(sum, trip.currency)}, must equal ${formatMoney(
-            amountCents,
-            trip.currency
+          `Exact splits total ${formatMoney(sum, expectedCurrency)}, must equal ${formatMoney(
+            expectedTotal,
+            expectedCurrency
           )}.`
         );
         return;
@@ -826,6 +984,7 @@ function ExpenseFormModal({ trip, members, exchangeRates = [], expense, onClose,
     formData.set('paidFromPool', paidFromPool ? 'true' : 'false');
     if (!paidFromPool) formData.set('paidByMemberId', paidBy);
     formData.set('splitType', splitType);
+    formData.set('splitCurrency', payloadSplitCurrency);
     formData.set('splits', JSON.stringify(splitsPayload));
     formData.set('notes', notes.trim());
     if (receiptFile) {
@@ -1033,9 +1192,41 @@ function ExpenseFormModal({ trip, members, exchangeRates = [], expense, onClose,
         </div>
 
         <div className="field">
-          <span className="field-label">
-            Split between members {isForeign ? `(in ${trip.currency})` : ''}
-          </span>
+          <div className="split-header-row">
+            <span className="field-label">
+              {isForeign
+                ? `Split between members (in ${
+                    splitType === 'exact' ? activeSplitCurrency : originalCurrency
+                  })`
+                : 'Split between members'}
+            </span>
+            {isForeign && splitType === 'exact' && (
+              <div
+                className="split-currency-toggle"
+                role="group"
+                aria-label="Exact split input currency"
+              >
+                <button
+                  id="split-currency-original"
+                  type="button"
+                  className={splitCurrency === 'original' ? 'active' : ''}
+                  aria-pressed={splitCurrency === 'original'}
+                  onClick={() => handleSplitCurrencyChange('original')}
+                >
+                  {originalCurrency}
+                </button>
+                <button
+                  id="split-currency-base"
+                  type="button"
+                  className={splitCurrency === 'base' ? 'active' : ''}
+                  aria-pressed={splitCurrency === 'base'}
+                  onClick={() => handleSplitCurrencyChange('base')}
+                >
+                  {trip.currency}
+                </button>
+              </div>
+            )}
+          </div>
           <div className="segmented" role="tablist" aria-label="Split mode">
             {['equal', 'exact', 'shares'].map((mode) => (
               <button
@@ -1052,6 +1243,13 @@ function ExpenseFormModal({ trip, members, exchangeRates = [], expense, onClose,
           <div className="split-list" style={{ marginTop: 8 }}>
             {members.map((m) => {
               const checked = selectedIds.includes(m.id);
+              const convertedForExact =
+                splitCurrency === 'original'
+                  ? basePreviewByMember[m.id] || 0
+                  : originalPreviewByMember[m.id] || 0;
+              const convertedCurrencyForExact =
+                splitCurrency === 'original' ? trip.currency : originalCurrency;
+              const hasExactValue = String(exactInputs[m.id] ?? '').trim() !== '';
               return (
                 <div key={m.id} className="split-row">
                   <label>
@@ -1065,21 +1263,39 @@ function ExpenseFormModal({ trip, members, exchangeRates = [], expense, onClose,
                     </span>
                   </label>
                   {checked && splitType === 'equal' && (
-                    <span className="split-preview">
-                      {formatMoney(previewByMember[m.id] || 0, trip.currency)}
-                    </span>
+                    <div className="split-preview-stack">
+                      <span className="split-preview">
+                        {formatMoney(originalPreviewByMember[m.id] || 0, originalCurrency)}
+                      </span>
+                      {isForeign && amountCents > 0 && (
+                        <span className="split-preview-sub">
+                          ≈ {formatMoney(basePreviewByMember[m.id] || 0, trip.currency)}
+                        </span>
+                      )}
+                    </div>
                   )}
                   {checked && splitType === 'exact' && (
-                    <input
-                      type="text"
-                      inputMode="decimal"
-                      className="input split-amount-input"
-                      placeholder="0.00"
-                      value={exactInputs[m.id] ?? ''}
-                      onChange={(e) =>
-                        setExactInputs((prev) => ({ ...prev, [m.id]: e.target.value }))
-                      }
-                    />
+                    <div className="split-exact-wrap">
+                      <div className="split-exact-input-row">
+                        <span className="split-exact-currency">{activeSplitCurrency}</span>
+                        <input
+                          id={`exp-exact-${m.id}`}
+                          type="text"
+                          inputMode="decimal"
+                          className="input split-amount-input"
+                          placeholder="0.00"
+                          value={exactInputs[m.id] ?? ''}
+                          onChange={(e) =>
+                            setExactInputs((prev) => ({ ...prev, [m.id]: e.target.value }))
+                          }
+                        />
+                      </div>
+                      {isForeign && effectiveRate > 0 && hasExactValue && (
+                        <span className="split-preview-sub">
+                          ≈ {formatMoney(convertedForExact, convertedCurrencyForExact)}
+                        </span>
+                      )}
+                    </div>
                   )}
                   {checked && splitType === 'shares' && (
                     <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -1094,22 +1310,42 @@ function ExpenseFormModal({ trip, members, exchangeRates = [], expense, onClose,
                           setShareInputs((prev) => ({ ...prev, [m.id]: e.target.value }))
                         }
                       />
-                      <span className="split-preview">
-                        {formatMoney(previewByMember[m.id] || 0, trip.currency)}
-                      </span>
+                      <div className="split-preview-stack">
+                        <span className="split-preview">
+                          {formatMoney(originalPreviewByMember[m.id] || 0, originalCurrency)}
+                        </span>
+                        {isForeign && amountCents > 0 && (
+                          <span className="split-preview-sub">
+                            ≈ {formatMoney(basePreviewByMember[m.id] || 0, trip.currency)}
+                          </span>
+                        )}
+                      </div>
                     </div>
                   )}
                 </div>
               );
             })}
           </div>
-          {splitType === 'exact' && amountCents > 0 && (
+          {splitType === 'exact' && activeSplitTotalCents > 0 && (
             <span
+              id="exp-exact-assigned"
               className="field-hint"
-              style={{ color: exactSumCents === amountCents ? 'var(--pool)' : 'var(--danger)' }}
+              style={{
+                color: exactSumCents === activeSplitTotalCents ? 'var(--pool)' : 'var(--danger)',
+              }}
             >
-              Assigned: {formatMoney(exactSumCents, trip.currency)} /{' '}
-              {formatMoney(amountCents, trip.currency)}
+              Assigned: {formatMoney(exactSumCents, activeSplitCurrency)} /{' '}
+              {formatMoney(activeSplitTotalCents, activeSplitCurrency)}
+              {exactSumCents !== activeSplitTotalCents && (
+                <>
+                  {' '}
+                  (
+                  {exactSumCents < activeSplitTotalCents
+                    ? `${formatMoney(activeSplitTotalCents - exactSumCents, activeSplitCurrency)} left`
+                    : `${formatMoney(exactSumCents - activeSplitTotalCents, activeSplitCurrency)} over`}
+                  )
+                </>
+              )}
             </span>
           )}
         </div>

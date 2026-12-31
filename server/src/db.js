@@ -100,6 +100,7 @@ export function initDatabase({ dbPath, uploadDir }) {
       expense_id INTEGER NOT NULL REFERENCES expenses(id) ON DELETE CASCADE,
       member_id INTEGER NOT NULL REFERENCES trip_members(id) ON DELETE RESTRICT,
       amount_cents INTEGER NOT NULL CHECK(amount_cents >= 0),
+      original_amount_cents INTEGER,
       share_weight REAL NOT NULL DEFAULT 1,
       UNIQUE(expense_id, member_id)
     );
@@ -162,6 +163,7 @@ export function initDatabase({ dbPath, uploadDir }) {
   ensureColumn(db, 'expenses', 'original_currency', 'TEXT');
   ensureColumn(db, 'expenses', 'original_amount_cents', 'INTEGER');
   ensureColumn(db, 'expenses', 'exchange_rate', 'REAL NOT NULL DEFAULT 1.0');
+  ensureColumn(db, 'expense_splits', 'original_amount_cents', 'INTEGER');
 
   return db;
 }

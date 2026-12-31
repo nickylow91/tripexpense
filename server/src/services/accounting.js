@@ -176,6 +176,81 @@ export function computeSplits({ amountCents, splitType, splits }) {
 }
 
 /**
+ * Compute deterministic integer-cent splits in both trip base currency and expense original currency.
+ * When splitType === 'exact' and splitCurrency === 'original', validates exact inputs against
+ * originalAmountCents and proportionally converts them into amountCents with exact sum equality.
+ */
+export function computeMultiCurrencySplits({
+  amountCents,
+  originalAmountCents,
+  splitType,
+  splits,
+  splitCurrency = 'base',
+}) {
+  if (!Number.isInteger(amountCents) || amountCents <= 0) {
+    throw new AccountingError('Amount must be a positive integer in cents');
+  }
+  const origTotal = Number.isInteger(originalAmountCents) ? originalAmountCents : amountCents;
+  if (!Number.isInteger(origTotal) || origTotal <= 0) {
+    throw new AccountingError('Original amount must be a positive integer in cents');
+  }
+
+  if (splitType === 'equal' || splitType === 'shares') {
+    const baseSplits = computeSplits({ amountCents, splitType, splits });
+    const origSplits =
+      origTotal === amountCents
+        ? baseSplits
+        : computeSplits({ amountCents: origTotal, splitType, splits });
+    const origByMember = new Map(origSplits.map((s) => [s.memberId, s.amountCents]));
+    return baseSplits.map((s) => ({
+      memberId: s.memberId,
+      amountCents: s.amountCents,
+      originalAmountCents: origByMember.get(s.memberId) ?? s.amountCents,
+      shareWeight: s.shareWeight,
+    }));
+  }
+
+  if (splitType !== 'exact') {
+    throw new AccountingError('Invalid split type');
+  }
+
+  const useOriginal = splitCurrency === 'original';
+  if (useOriginal) {
+    const origInputSplits = Array.isArray(splits)
+      ? splits.map((s) => ({
+          memberId: s?.memberId,
+          amountCents: s?.originalAmountCents ?? s?.amountCents,
+        }))
+      : splits;
+    const origSplits = computeSplits({
+      amountCents: origTotal,
+      splitType: 'exact',
+      splits: origInputSplits,
+    });
+    const baseSplits =
+      origTotal === amountCents ? origSplits : rescaleExactSplits(origSplits, amountCents);
+    const baseByMember = new Map(baseSplits.map((s) => [s.memberId, s.amountCents]));
+    return origSplits.map((s) => ({
+      memberId: s.memberId,
+      amountCents: baseByMember.get(s.memberId) ?? 0,
+      originalAmountCents: s.amountCents,
+      shareWeight: 1,
+    }));
+  }
+
+  const baseSplits = computeSplits({ amountCents, splitType: 'exact', splits });
+  const origSplits =
+    origTotal === amountCents ? baseSplits : rescaleExactSplits(baseSplits, origTotal);
+  const origByMember = new Map(origSplits.map((s) => [s.memberId, s.amountCents]));
+  return baseSplits.map((s) => ({
+    memberId: s.memberId,
+    amountCents: s.amountCents,
+    originalAmountCents: origByMember.get(s.memberId) ?? 0,
+    shareWeight: 1,
+  }));
+}
+
+/**
  * Compute per-member balances, shared pool summary, and minimal suggested settlement transfers.
  * Identity guaranteed: sum(member.netBalanceCents) === pool.balanceCents.
  */
