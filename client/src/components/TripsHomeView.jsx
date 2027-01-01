@@ -94,30 +94,62 @@ export function TripsHomeView({ user, onOpenTrip, notify }) {
                       <LockIcon size={12} /> Read Only
                     </span>
                   ) : (
-                    <span className="badge badge-primary">{trip.currency}</span>
+                    <span className="badge badge-primary">
+                      {s.currencies?.length > 1 ? s.currencies.join(' · ') : trip.currency}
+                    </span>
                   )}
                 </div>
 
                 <div className="trip-card-stats">
                   <div>
                     <div className="mini-stat-label">Total Spent</div>
-                    <div className="mini-stat-value amount">
-                      {formatMoney(s.totalExpenseCents, trip.currency)}
-                    </div>
+                    {!s.spendingByCurrency || s.spendingByCurrency.length === 0 ? (
+                      <div className="mini-stat-value amount">
+                        {formatMoney(0, trip.currency)}
+                      </div>
+                    ) : (
+                      <div>
+                        <div className="mini-stat-value amount">
+                          {formatMoney(
+                            s.spendingByCurrency[0].totalExpenseCents,
+                            s.spendingByCurrency[0].currency
+                          )}
+                        </div>
+                        {s.spendingByCurrency.slice(1).map((item) => (
+                          <div key={item.currency} className="multi-cur-extra amount">
+                            + {formatMoney(item.totalExpenseCents, item.currency)}
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
                   <div>
                     <div className="mini-stat-label">Shared Pool</div>
-                    <div
-                      className={`mini-stat-value amount ${
-                        s.poolBalanceCents > 0
-                          ? 'amount-pos'
-                          : s.poolBalanceCents < 0
-                          ? 'amount-neg'
-                          : 'amount-zero'
-                      }`}
-                    >
-                      {formatMoney(s.poolBalanceCents, trip.currency)}
-                    </div>
+                    {!s.poolByCurrency || s.poolByCurrency.length === 0 ? (
+                      <div className="mini-stat-value amount amount-zero">
+                        {formatMoney(0, trip.currency)}
+                      </div>
+                    ) : (
+                      <div>
+                        {s.poolByCurrency.map((item, idx) => (
+                          <div
+                            key={item.currency}
+                            className={`${
+                              idx === 0 ? 'mini-stat-value' : 'multi-cur-extra'
+                            } amount ${
+                              item.balanceCents > 0
+                                ? 'amount-pos'
+                                : item.balanceCents < 0
+                                ? 'amount-neg'
+                                : 'amount-zero'
+                            }`}
+                          >
+                            {idx > 0 && item.balanceCents >= 0 ? '+ ' : ''}
+                            {formatMoney(item.balanceCents, item.currency)}
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -228,7 +260,7 @@ function CreateTripModal({ currentUser, onClose, onCreated }) {
 
         <div className="input-row two-col">
           <div className="field">
-            <label htmlFor="trip-currency-select">Currency</label>
+            <label htmlFor="trip-currency-select">Default currency</label>
             <select
               id="trip-currency-select"
               className="select"
@@ -241,6 +273,9 @@ function CreateTripModal({ currentUser, onClose, onCreated }) {
                 </option>
               ))}
             </select>
+            <span className="field-hint">
+              You can log expenses and pool deposits in other currencies separately inside this trip.
+            </span>
           </div>
           <div className="field">
             <label htmlFor="trip-desc-input">Description (optional)</label>

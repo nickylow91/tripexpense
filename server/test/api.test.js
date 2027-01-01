@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { after, before, describe, it } from 'node:test';
 import { createApp } from '../src/app.js';
+import { initDatabase } from '../src/db.js';
 
 // Valid minimal 1x1 transparent PNG
 const VALID_PNG = Buffer.from(
@@ -278,8 +280,8 @@ describe('TripExpense API Integration', () => {
     const bal = await balRes.json();
     assert.equal(bal.pool.balanceCents, 10000);
     assert.equal(
-      bal.members.reduce((s, m) => s + m.netBalanceCents, 0),
-      bal.pool.balanceCents
+      bal.byCurrency.MYR.members.reduce((s, m) => s + m.netBalanceCents, 0),
+      bal.byCurrency.MYR.pool.balanceCents
     );
 
     const csvRes = await bobClient.request('GET', `/api/trips/${tripId}/export.csv`);
@@ -354,33 +356,23 @@ describe('TripExpense API Integration', () => {
     );
   });
 
-  it('supports trip fixed exchange rates, foreign-currency expenses, recalculation, and all 12 receipt categories', async () => {
-    // Reject setting a rate for the trip's base currency (MYR)
-    const badRate = await aliceClient.request('PUT', `/api/trips/${tripId}/rates/MYR`, {
-      json: { rateToBase: 1 },
-    });
-    assert.equal(badRate.status, 400);
-
-    // Bob (read-only) cannot configure fixed rates
+  it('removes /rates endpoints, keeps currencies separate in expenses/summary/CSV, and accepts all 12 receipt categories', async () => {
+    // Fixed exchange rate endpoints must no longer exist
+    assert.equal((await aliceClient.request('GET', `/api/trips/${tripId}/rates`)).status, 404);
     assert.equal(
-      (await bobClient.request('PUT', `/api/trips/${tripId}/rates/JPY`, { json: { rateToBase: 0.03 } }))
+      (await aliceClient.request('PUT', `/api/trips/${tripId}/rates/JPY`, { json: { rateToBase: 0.03 } }))
         .status,
-      403
+      404
     );
+    assert.equal((await aliceClient.request('DELETE', `/api/trips/${tripId}/rates/JPY`)).status, 404);
 
-    // Alice saves fixed rate 1 JPY = 0.03 MYR
-    const setRate = await aliceClient.request('PUT', `/api/trips/${tripId}/rates/JPY`, {
-      json: { rateToBase: 0.03, note: 'Agreed group cash rate' },
-    });
-    assert.equal(setRate.status, 200);
-
-    // Create expense in JPY 5,000.00 using saved fixed rate -> MYR 150.00
+    // Create expense in JPY 5,000.00 directly with NO exchange rate needed
     const fxExp = await aliceClient.request('POST', `/api/trips/${tripId}/expenses`, {
       json: {
         title: 'Shinkansen Tickets',
         category: 'flight',
-        originalCurrency: 'JPY',
-        originalAmountCents: 500000,
+        currency: 'JPY',
+        amountCents: 500000,
         spentAt: '2026-12-26T16:00:00.000Z',
         paidFromPool: false,
         paidByMemberId: aliceMemberId,
@@ -390,22 +382,18 @@ describe('TripExpense API Integration', () => {
     });
     assert.equal(fxExp.status, 201);
     const fxData = (await fxExp.json()).expense;
-    assert.equal(fxData.originalCurrency, 'JPY');
-    assert.equal(fxData.originalAmountCents, 500000);
-    assert.equal(fxData.exchangeRate, 0.03);
-    assert.equal(fxData.amountCents, 15000);
-    assert.equal(fxData.splits[0].amountCents, 7500);
+    assert.equal(fxData.currency, 'JPY');
+    assert.equal(fxData.amountCents, 500000);
+    assert.equal(fxData.splits[0].amountCents, 250000);
     assert.equal(fxData.category, 'flight');
 
-    // Save-as-trip-rate directly from an expense in SGD
+    // Create expense in SGD 10.00 using legacy field aliases for safety
     const sgdExp = await aliceClient.request('POST', `/api/trips/${tripId}/expenses`, {
       json: {
         title: 'Airport Coffee',
         category: 'drinks',
         originalCurrency: 'SGD',
         originalAmountCents: 1000,
-        exchangeRate: 3.3,
-        saveAsTripRate: true,
         paidFromPool: false,
         paidByMemberId: aliceMemberId,
         splitType: 'equal',
@@ -413,28 +401,24 @@ describe('TripExpense API Integration', () => {
       },
     });
     assert.equal(sgdExp.status, 201);
-    assert.equal((await sgdExp.json()).expense.amountCents, 3300);
+    const sgdData = (await sgdExp.json()).expense;
+    assert.equal(sgdData.currency, 'SGD');
+    assert.equal(sgdData.amountCents, 1000);
 
-    const ratesList = await (await bobClient.request('GET', `/api/trips/${tripId}/rates`)).json();
-    assert.equal(ratesList.rates.length, 2);
+    // Trip summary reports MYR, JPY, and SGD separately
+    const tripRes = await (await bobClient.request('GET', `/api/trips/${tripId}`)).json();
+    assert.deepEqual(tripRes.trip.summary.currencies, ['MYR', 'JPY', 'SGD']);
+    assert.equal(tripRes.trip.summary.spendingByCurrency.find((x) => x.currency === 'JPY').totalExpenseCents, 500000);
+    assert.equal(tripRes.trip.summary.spendingByCurrency.find((x) => x.currency === 'SGD').totalExpenseCents, 1000);
+    assert.equal(tripRes.exchangeRates, undefined);
 
-    // Update JPY rate to 0.032 with recalculateExisting: true -> 5000 * 0.032 = MYR 160.00
-    const recalc = await aliceClient.request('PUT', `/api/trips/${tripId}/rates/JPY`, {
-      json: { rateToBase: 0.032, recalculateExisting: true },
-    });
-    assert.equal(recalc.status, 200);
-    assert.equal((await recalc.json()).recalculatedCount, 1);
-
-    const listAfter = await (await bobClient.request('GET', `/api/trips/${tripId}/expenses`)).json();
-    const updatedFx = listAfter.expenses.find((e) => e.id === fxData.id);
-    assert.equal(updatedFx.amountCents, 16000);
-    assert.equal(updatedFx.splits[0].amountCents, 8000);
-
-    // CSV includes Original Currency / Original Amount / Exchange Rate columns
+    // CSV uses clean Currency and Amount columns without conversion columns
     const csvRes = await bobClient.request('GET', `/api/trips/${tripId}/export.csv`);
     const csvText = await csvRes.text();
-    assert.ok(csvText.includes('Original Currency'));
-    assert.ok(csvText.includes('JPY,5000.00,0.032,MYR,160.00'));
+    assert.ok(csvText.includes('Currency,Amount,Has Receipt'));
+    assert.ok(!csvText.includes('Exchange Rate'));
+    assert.ok(csvText.includes('JPY,5000.00'));
+    assert.ok(csvText.includes('SGD,10.00'));
 
     // Verify all 12 categories are accepted
     for (const cat of ['food', 'drinks', 'transport', 'flight', 'accommodation', 'activities', 'tickets', 'groceries', 'shopping', 'fuel', 'health', 'other']) {
@@ -452,9 +436,6 @@ describe('TripExpense API Integration', () => {
       assert.equal(r.status, 201);
       assert.equal((await r.json()).expense.category, cat);
     }
-
-    // Delete SGD saved rate cleanly
-    assert.equal((await aliceClient.request('DELETE', `/api/trips/${tripId}/rates/SGD`)).status, 200);
   });
 
   it('removes SMTP endpoints and supports link-only invitations', async () => {
@@ -552,8 +533,8 @@ describe('TripExpense API Integration', () => {
     const beforeBalances = await (
       await adminClient.request('GET', `/api/trips/${tripId}/balances`)
     ).json();
-    const samBefore = beforeBalances.members.find((m) => m.memberId === samMemberId);
-    const minaBefore = beforeBalances.members.find((m) => m.memberId === minaMemberId);
+    const samBefore = beforeBalances.byCurrency.MYR.members.find((m) => m.memberId === samMemberId);
+    const minaBefore = beforeBalances.byCurrency.MYR.members.find((m) => m.memberId === minaMemberId);
     assert.equal(samBefore.poolNetDepositedCents, 10000);
     assert.equal(samBefore.directPaidCents, 4000);
     assert.equal(samBefore.totalShareCents, 2000);
@@ -685,8 +666,8 @@ describe('TripExpense API Integration', () => {
     const afterBalances = await (
       await adminClient.request('GET', `/api/trips/${tripId}/balances`)
     ).json();
-    const samAfter = afterBalances.members.find((m) => m.memberId === samMemberId);
-    const minaAfter = afterBalances.members.find((m) => m.memberId === minaMemberId);
+    const samAfter = afterBalances.byCurrency.MYR.members.find((m) => m.memberId === samMemberId);
+    const minaAfter = afterBalances.byCurrency.MYR.members.find((m) => m.memberId === minaMemberId);
     assert.equal(samAfter.netBalanceCents, samBefore.netBalanceCents);
     assert.equal(samAfter.poolNetDepositedCents, samBefore.poolNetDepositedCents);
     assert.equal(samAfter.directPaidCents, samBefore.directPaidCents);
@@ -739,82 +720,254 @@ describe('TripExpense API Integration', () => {
     assert.equal(setDavid.status, 200);
   });
 
-  it('supports exact splits entered in foreign currency, editing, and rate recalculation', async () => {
-    // Save fixed rate 1 USD = 4.00 MYR
+  it('tracks separate JPY and MYR balances and settlements without mixing currencies', async () => {
+    // Pool deposit in JPY (500,000.00) on MYR trip
+    const jpyDep = await aliceClient.request('POST', `/api/trips/${tripId}/pool`, {
+      json: {
+        memberId: aliceMemberId,
+        type: 'deposit',
+        currency: 'JPY',
+        amountCents: 50000000,
+        note: 'JPY cash pool',
+      },
+    });
+    assert.equal(jpyDep.status, 201);
+    assert.equal((await jpyDep.json()).transaction.currency, 'JPY');
+
+    // Create JPY 1,000,000.00 expense paid by Alice, split 400k / 600k exact
+    const jpyExpRes = await aliceClient.request('POST', `/api/trips/${tripId}/expenses`, {
+      json: {
+        title: 'Tokyo Hotel Block',
+        category: 'accommodation',
+        currency: 'JPY',
+        amountCents: 100000000,
+        paidFromPool: false,
+        paidByMemberId: aliceMemberId,
+        splitType: 'exact',
+        splits: [
+          { memberId: aliceMemberId, amountCents: 40000000 },
+          { memberId: bobMemberId, amountCents: 60000000 },
+        ],
+      },
+    });
+    assert.equal(jpyExpRes.status, 201);
+    const jpyExp = (await jpyExpRes.json()).expense;
+    assert.equal(jpyExp.currency, 'JPY');
+    assert.equal(jpyExp.amountCents, 100000000);
+    assert.equal(jpyExp.splits.find((s) => s.memberId === bobMemberId).amountCents, 60000000);
+
+    // Filter expenses by currency=JPY
+    const filteredJpy = await (
+      await bobClient.request('GET', `/api/trips/${tripId}/expenses?currency=JPY`)
+    ).json();
+    assert.ok(filteredJpy.expenses.length >= 2);
+    assert.ok(filteredJpy.expenses.every((e) => e.currency === 'JPY'));
+
+    // Balances separate MYR and JPY independently
+    const balBefore = await (await bobClient.request('GET', `/api/trips/${tripId}/balances`)).json();
+    assert.ok(balBefore.currencies.includes('MYR'));
+    assert.ok(balBefore.currencies.includes('JPY'));
+    const jpyBobBefore = balBefore.byCurrency.JPY.members.find((m) => m.memberId === bobMemberId);
+    const myrBobBefore = balBefore.byCurrency.MYR.members.find((m) => m.memberId === bobMemberId);
+    assert.ok(jpyBobBefore.netBalanceCents < 0);
+
+    // Record a USD settlement to verify non-default settlement currency stays strictly separate
+    const settleRes = await aliceClient.request('POST', `/api/trips/${tripId}/settlements`, {
+      json: {
+        fromMemberId: bobMemberId,
+        toMemberId: aliceMemberId,
+        currency: 'USD',
+        amountCents: 5000,
+        note: 'USD test settlement',
+      },
+    });
+    assert.equal(settleRes.status, 201);
+    const settleBody = (await settleRes.json()).settlement;
+    assert.equal(settleBody.currency, 'USD');
+
+    const balAfter = await (await bobClient.request('GET', `/api/trips/${tripId}/balances`)).json();
+    const jpyBobAfter = balAfter.byCurrency.JPY.members.find((m) => m.memberId === bobMemberId);
+    const myrBobAfter = balAfter.byCurrency.MYR.members.find((m) => m.memberId === bobMemberId);
+    assert.equal(jpyBobAfter.netBalanceCents, jpyBobBefore.netBalanceCents);
+    assert.equal(myrBobAfter.netBalanceCents, myrBobBefore.netBalanceCents);
     assert.equal(
-      (
-        await aliceClient.request('PUT', `/api/trips/${tripId}/rates/USD`, {
-          json: { rateToBase: 4.0, note: 'Test USD rate' },
-        })
-      ).status,
+      balAfter.byCurrency.USD.members.find((m) => m.memberId === bobMemberId).netBalanceCents,
+      5000
+    );
+
+    // Delete USD test settlement cleanly
+    assert.equal(
+      (await aliceClient.request('DELETE', `/api/trips/${tripId}/settlements/${settleBody.id}`)).status,
       200
     );
 
-    // Create USD 100.00 expense split exactly USD 25.00 / USD 75.00 in original currency
-    const createRes = await aliceClient.request('POST', `/api/trips/${tripId}/expenses`, {
-      json: {
-        title: 'USD Duty Free',
-        category: 'shopping',
-        originalCurrency: 'USD',
-        originalAmountCents: 10000,
-        paidFromPool: false,
-        paidByMemberId: aliceMemberId,
-        splitType: 'exact',
-        splitCurrency: 'original',
-        splits: [
-          { memberId: aliceMemberId, originalAmountCents: 2500 },
-          { memberId: bobMemberId, originalAmountCents: 7500 },
-        ],
-      },
-    });
-    assert.equal(createRes.status, 201);
-    const created = (await createRes.json()).expense;
-    assert.equal(created.amountCents, 40000);
-    const aliceSplit = created.splits.find((s) => s.memberId === aliceMemberId);
-    const bobSplit = created.splits.find((s) => s.memberId === bobMemberId);
-    assert.equal(aliceSplit.originalAmountCents, 2500);
-    assert.equal(aliceSplit.amountCents, 10000);
-    assert.equal(bobSplit.originalAmountCents, 7500);
-    assert.equal(bobSplit.amountCents, 30000);
+    // Pool endpoint exposes separate currency summaries
+    const poolRes = await (await bobClient.request('GET', `/api/trips/${tripId}/pool`)).json();
+    assert.ok(poolRes.currencies.includes('JPY'));
+    assert.equal(poolRes.byCurrency.JPY.pool.totalDepositedCents, 50000000);
+  });
 
-    // Edit expense split in original currency to USD 40.00 / USD 60.00 (without explicit splitCurrency -> inferred)
-    const editRes = await aliceClient.request('PUT', `/api/trips/${tripId}/expenses/${created.id}`, {
-      json: {
-        title: 'USD Duty Free',
-        category: 'shopping',
-        originalCurrency: 'USD',
-        originalAmountCents: 10000,
-        exchangeRate: 4.0,
-        paidFromPool: false,
-        paidByMemberId: aliceMemberId,
-        splitType: 'exact',
-        splits: [
-          { memberId: aliceMemberId, originalAmountCents: 4000 },
-          { memberId: bobMemberId, originalAmountCents: 6000 },
-        ],
-      },
-    });
-    assert.equal(editRes.status, 200);
-    const edited = (await editRes.json()).expense;
-    assert.equal(edited.splits.find((s) => s.memberId === aliceMemberId).originalAmountCents, 4000);
-    assert.equal(edited.splits.find((s) => s.memberId === bobMemberId).amountCents, 24000);
+  it('migrates legacy converted SQLite databases cleanly and idempotently', () => {
+    const migDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tripexpense-mig-'));
+    const migDbPath = path.join(migDir, 'legacy.db');
+    const migUploads = path.join(migDir, 'uploads');
 
-    // Recalculate USD rate to 4.50 -> preserves USD 40/60 exact splits while updating MYR to 180/270
-    const recalcRes = await aliceClient.request('PUT', `/api/trips/${tripId}/rates/USD`, {
-      json: { rateToBase: 4.5, recalculateExisting: true },
-    });
-    assert.equal(recalcRes.status, 200);
-    assert.equal((await recalcRes.json()).recalculatedCount, 1);
+    try {
+      const legacy = new DatabaseSync(migDbPath);
+      legacy.exec(`
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE users (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+          display_name TEXT NOT NULL,
+          password_hash TEXT NOT NULL,
+          role TEXT NOT NULL DEFAULT 'user',
+          default_access TEXT NOT NULL DEFAULT 'write',
+          is_active INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE TABLE trips (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL,
+          description TEXT NOT NULL DEFAULT '',
+          currency TEXT NOT NULL DEFAULT 'JPY',
+          created_by INTEGER,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE TABLE trip_members (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          trip_id INTEGER NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+          user_id INTEGER,
+          display_name TEXT NOT NULL,
+          access_level TEXT NOT NULL DEFAULT 'read',
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE TABLE trip_exchange_rates (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          trip_id INTEGER NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+          currency TEXT NOT NULL,
+          rate_to_base REAL NOT NULL,
+          note TEXT NOT NULL DEFAULT '',
+          updated_by INTEGER,
+          updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+          UNIQUE(trip_id, currency)
+        );
+        CREATE TABLE expenses (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          trip_id INTEGER NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+          title TEXT NOT NULL,
+          category TEXT NOT NULL DEFAULT 'other',
+          amount_cents INTEGER NOT NULL,
+          original_currency TEXT,
+          original_amount_cents INTEGER,
+          exchange_rate REAL NOT NULL DEFAULT 1.0,
+          spent_at TEXT NOT NULL,
+          paid_from_pool INTEGER NOT NULL DEFAULT 0,
+          paid_by_member_id INTEGER,
+          split_type TEXT NOT NULL DEFAULT 'equal',
+          notes TEXT NOT NULL DEFAULT '',
+          receipt_filename TEXT,
+          receipt_mime TEXT,
+          created_by INTEGER,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE TABLE expense_splits (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          expense_id INTEGER NOT NULL REFERENCES expenses(id) ON DELETE CASCADE,
+          member_id INTEGER NOT NULL REFERENCES trip_members(id) ON DELETE RESTRICT,
+          amount_cents INTEGER NOT NULL,
+          original_amount_cents INTEGER,
+          share_weight REAL NOT NULL DEFAULT 1,
+          UNIQUE(expense_id, member_id)
+        );
+        CREATE TABLE pool_transactions (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          trip_id INTEGER NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+          member_id INTEGER NOT NULL REFERENCES trip_members(id) ON DELETE RESTRICT,
+          type TEXT NOT NULL,
+          amount_cents INTEGER NOT NULL,
+          transacted_at TEXT NOT NULL,
+          note TEXT NOT NULL DEFAULT '',
+          receipt_filename TEXT,
+          receipt_mime TEXT,
+          created_by INTEGER,
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE TABLE settlements (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          trip_id INTEGER NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+          from_member_id INTEGER NOT NULL,
+          to_member_id INTEGER NOT NULL,
+          amount_cents INTEGER NOT NULL,
+          settled_at TEXT NOT NULL,
+          note TEXT NOT NULL DEFAULT '',
+          created_by INTEGER,
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+      `);
+      legacy.exec(`
+        INSERT INTO trips (id, name, currency) VALUES (1, 'Legacy Tokyo', 'JPY');
+        INSERT INTO trip_members (id, trip_id, display_name) VALUES (1, 1, 'Alice'), (2, 1, 'Bob');
+        -- Exact expense with original_amount_cents preserved on splits (MYR 100 -> JPY 3500)
+        INSERT INTO expenses (id, trip_id, title, category, amount_cents, original_currency, original_amount_cents, exchange_rate, spent_at, paid_from_pool, paid_by_member_id, split_type)
+        VALUES (1, 1, 'MYR Exact', 'shopping', 350000, 'MYR', 10000, 35.0, '2026-12-01T00:00:00.000Z', 0, 1, 'exact');
+        INSERT INTO expense_splits (expense_id, member_id, amount_cents, original_amount_cents, share_weight)
+        VALUES (1, 1, 105000, 3000, 1), (1, 2, 245000, 7000, 1);
 
-    const listAfter = await (await bobClient.request('GET', `/api/trips/${tripId}/expenses`)).json();
-    const afterExp = listAfter.expenses.find((e) => e.id === created.id);
-    assert.equal(afterExp.amountCents, 45000);
-    const afterAlice = afterExp.splits.find((s) => s.memberId === aliceMemberId);
-    const afterBob = afterExp.splits.find((s) => s.memberId === bobMemberId);
-    assert.equal(afterAlice.originalAmountCents, 4000);
-    assert.equal(afterAlice.amountCents, 18000);
-    assert.equal(afterBob.originalAmountCents, 6000);
-    assert.equal(afterBob.amountCents, 27000);
+        -- Equal expense with NULL original_amount_cents on splits (MYR 100 -> JPY 3500)
+        INSERT INTO expenses (id, trip_id, title, category, amount_cents, original_currency, original_amount_cents, exchange_rate, spent_at, paid_from_pool, paid_by_member_id, split_type)
+        VALUES (2, 1, 'MYR Equal', 'food', 350000, 'MYR', 10000, 35.0, '2026-12-01T01:00:00.000Z', 0, 1, 'equal');
+        INSERT INTO expense_splits (expense_id, member_id, amount_cents, original_amount_cents, share_weight)
+        VALUES (2, 1, 175000, NULL, 1), (2, 2, 175000, NULL, 1);
+
+        -- Shares expense with NULL original_amount_cents (MYR 90 -> JPY 3150, 1:2)
+        INSERT INTO expenses (id, trip_id, title, category, amount_cents, original_currency, original_amount_cents, exchange_rate, spent_at, paid_from_pool, paid_by_member_id, split_type)
+        VALUES (3, 1, 'MYR Shares', 'transport', 315000, 'MYR', 9000, 35.0, '2026-12-01T02:00:00.000Z', 0, 1, 'shares');
+        INSERT INTO expense_splits (expense_id, member_id, amount_cents, original_amount_cents, share_weight)
+        VALUES (3, 1, 105000, NULL, 1), (3, 2, 210000, NULL, 2);
+
+        -- Legacy exact expense with NULL original_amount_cents (MYR 100 -> JPY 3500, 20:80)
+        INSERT INTO expenses (id, trip_id, title, category, amount_cents, original_currency, original_amount_cents, exchange_rate, spent_at, paid_from_pool, paid_by_member_id, split_type)
+        VALUES (4, 1, 'MYR Legacy Exact', 'other', 350000, 'MYR', 10000, 35.0, '2026-12-01T03:00:00.000Z', 0, 1, 'exact');
+        INSERT INTO expense_splits (expense_id, member_id, amount_cents, original_amount_cents, share_weight)
+        VALUES (4, 1, 70000, NULL, 1), (4, 2, 280000, NULL, 1);
+
+        INSERT INTO pool_transactions (trip_id, member_id, type, amount_cents, transacted_at)
+        VALUES (1, 1, 'deposit', 500000, '2026-12-01T00:00:00.000Z');
+        INSERT INTO settlements (trip_id, from_member_id, to_member_id, amount_cents, settled_at)
+        VALUES (1, 2, 1, 100000, '2026-12-02T00:00:00.000Z');
+      `);
+      legacy.close();
+
+      // Run initDatabase twice to verify idempotency
+      const db1 = initDatabase({ dbPath: migDbPath, uploadDir: migUploads });
+      db1.close();
+      const db2 = initDatabase({ dbPath: migDbPath, uploadDir: migUploads });
+
+      const exps = db2.prepare('SELECT * FROM expenses ORDER BY id ASC').all();
+      assert.equal(exps[0].currency, 'MYR');
+      assert.equal(exps[0].amount_cents, 10000);
+      assert.equal(exps[0].exchange_rate, 1);
+      const s1 = db2.prepare('SELECT * FROM expense_splits WHERE expense_id = 1 ORDER BY member_id').all();
+      assert.deepEqual(s1.map((s) => s.amount_cents), [3000, 7000]);
+
+      const s2 = db2.prepare('SELECT * FROM expense_splits WHERE expense_id = 2 ORDER BY member_id').all();
+      assert.deepEqual(s2.map((s) => s.amount_cents), [5000, 5000]);
+
+      const s3 = db2.prepare('SELECT * FROM expense_splits WHERE expense_id = 3 ORDER BY member_id').all();
+      assert.deepEqual(s3.map((s) => s.amount_cents), [3000, 6000]);
+
+      const s4 = db2.prepare('SELECT * FROM expense_splits WHERE expense_id = 4 ORDER BY member_id').all();
+      assert.deepEqual(s4.map((s) => s.amount_cents), [2000, 8000]);
+
+      assert.equal(db2.prepare('SELECT currency FROM pool_transactions').get().currency, 'JPY');
+      assert.equal(db2.prepare('SELECT currency FROM settlements').get().currency, 'JPY');
+      db2.close();
+    } finally {
+      fs.rmSync(migDir, { recursive: true, force: true });
+    }
   });
 
   it('prevents deleting referenced members, allows deleting unreferenced guest, and cascades trip delete cleanly', async () => {

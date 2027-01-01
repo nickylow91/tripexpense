@@ -1,11 +1,133 @@
 import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
+import { computeSplits, rescaleExactSplits } from './services/accounting.js';
 
 function ensureColumn(db, table, column, sqlDef) {
   const cols = db.prepare(`PRAGMA table_info(${table})`).all();
   if (!cols.some((c) => c.name === column)) {
     db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${sqlDef}`);
   }
+}
+
+function migrateSeparateCurrencies(db) {
+  const pendingExpenses = db
+    .prepare(
+      `SELECT e.*, t.currency AS trip_currency
+       FROM expenses e
+       JOIN trips t ON t.id = e.trip_id
+       WHERE e.currency IS NULL OR e.currency = ''`
+    )
+    .all();
+
+  const pendingPoolCount = db
+    .prepare("SELECT COUNT(*) AS c FROM pool_transactions WHERE currency IS NULL OR currency = ''")
+    .get().c;
+  const pendingSettleCount = db
+    .prepare("SELECT COUNT(*) AS c FROM settlements WHERE currency IS NULL OR currency = ''")
+    .get().c;
+
+  if (pendingExpenses.length === 0 && pendingPoolCount === 0 && pendingSettleCount === 0) {
+    return;
+  }
+
+  withTransaction(db, () => {
+    const selectSplits = db.prepare(
+      'SELECT * FROM expense_splits WHERE expense_id = ? ORDER BY member_id ASC'
+    );
+    const updateSplit = db.prepare(
+      'UPDATE expense_splits SET amount_cents = ?, original_amount_cents = ? WHERE id = ?'
+    );
+    const backfillNullSplitOrig = db.prepare(
+      'UPDATE expense_splits SET original_amount_cents = amount_cents WHERE expense_id = ? AND original_amount_cents IS NULL'
+    );
+    const updateExpense = db.prepare(
+      `UPDATE expenses
+       SET currency = ?, amount_cents = ?, original_currency = ?, original_amount_cents = ?, exchange_rate = 1.0
+       WHERE id = ?`
+    );
+
+    for (const row of pendingExpenses) {
+      const nativeCurrency =
+        row.original_currency && String(row.original_currency).trim()
+          ? String(row.original_currency).trim().toUpperCase().slice(0, 8)
+          : row.trip_currency;
+      const nativeAmountCents =
+        row.original_amount_cents !== null &&
+        row.original_amount_cents !== undefined &&
+        Number(row.original_amount_cents) > 0
+          ? Number(row.original_amount_cents)
+          : Number(row.amount_cents);
+
+      const existingSplits = selectSplits.all(row.id);
+
+      if (nativeAmountCents !== Number(row.amount_cents) && existingSplits.length > 0) {
+        const allHaveOrig = existingSplits.every(
+          (s) => s.original_amount_cents !== null && s.original_amount_cents !== undefined
+        );
+        const origSum = allHaveOrig
+          ? existingSplits.reduce((sum, s) => sum + Number(s.original_amount_cents), 0)
+          : -1;
+
+        let newByMember;
+        if (allHaveOrig && origSum === nativeAmountCents) {
+          newByMember = new Map(
+            existingSplits.map((s) => [s.member_id, Number(s.original_amount_cents)])
+          );
+        } else if (row.split_type === 'equal') {
+          const computed = computeSplits({
+            amountCents: nativeAmountCents,
+            splitType: 'equal',
+            splits: existingSplits.map((s) => ({ memberId: s.member_id })),
+          });
+          newByMember = new Map(computed.map((s) => [s.memberId, s.amountCents]));
+        } else if (row.split_type === 'shares') {
+          const computed = computeSplits({
+            amountCents: nativeAmountCents,
+            splitType: 'shares',
+            splits: existingSplits.map((s) => ({
+              memberId: s.member_id,
+              shareWeight: s.share_weight,
+            })),
+          });
+          newByMember = new Map(computed.map((s) => [s.memberId, s.amountCents]));
+        } else {
+          const rescaled = rescaleExactSplits(existingSplits, nativeAmountCents);
+          newByMember = new Map(rescaled.map((s) => [s.memberId, s.amountCents]));
+        }
+
+        for (const s of existingSplits) {
+          const nextCents = newByMember.get(s.member_id) ?? 0;
+          updateSplit.run(nextCents, nextCents, s.id);
+        }
+      } else {
+        backfillNullSplitOrig.run(row.id);
+      }
+
+      updateExpense.run(
+        nativeCurrency,
+        nativeAmountCents,
+        nativeCurrency,
+        nativeAmountCents,
+        row.id
+      );
+    }
+
+    if (pendingPoolCount > 0) {
+      db.exec(`
+        UPDATE pool_transactions
+        SET currency = (SELECT t.currency FROM trips t WHERE t.id = pool_transactions.trip_id)
+        WHERE currency IS NULL OR currency = ''
+      `);
+    }
+
+    if (pendingSettleCount > 0) {
+      db.exec(`
+        UPDATE settlements
+        SET currency = (SELECT t.currency FROM trips t WHERE t.id = settlements.trip_id)
+        WHERE currency IS NULL OR currency = ''
+      `);
+    }
+  });
 }
 
 export function initDatabase({ dbPath, uploadDir }) {
@@ -62,22 +184,12 @@ export function initDatabase({ dbPath, uploadDir }) {
     CREATE UNIQUE INDEX IF NOT EXISTS idx_trip_members_trip_user
       ON trip_members(trip_id, user_id) WHERE user_id IS NOT NULL;
 
-    CREATE TABLE IF NOT EXISTS trip_exchange_rates (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      trip_id INTEGER NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
-      currency TEXT NOT NULL,
-      rate_to_base REAL NOT NULL CHECK(rate_to_base > 0),
-      note TEXT NOT NULL DEFAULT '',
-      updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
-      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-      UNIQUE(trip_id, currency)
-    );
-
     CREATE TABLE IF NOT EXISTS expenses (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       trip_id INTEGER NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
       title TEXT NOT NULL,
       category TEXT NOT NULL DEFAULT 'other',
+      currency TEXT,
       amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
       original_currency TEXT,
       original_amount_cents INTEGER,
@@ -110,6 +222,7 @@ export function initDatabase({ dbPath, uploadDir }) {
       trip_id INTEGER NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
       member_id INTEGER NOT NULL REFERENCES trip_members(id) ON DELETE RESTRICT,
       type TEXT NOT NULL CHECK(type IN ('deposit', 'refund')),
+      currency TEXT,
       amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
       transacted_at TEXT NOT NULL,
       note TEXT NOT NULL DEFAULT '',
@@ -124,6 +237,7 @@ export function initDatabase({ dbPath, uploadDir }) {
       trip_id INTEGER NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
       from_member_id INTEGER NOT NULL REFERENCES trip_members(id) ON DELETE RESTRICT,
       to_member_id INTEGER NOT NULL REFERENCES trip_members(id) ON DELETE RESTRICT,
+      currency TEXT,
       amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
       settled_at TEXT NOT NULL,
       note TEXT NOT NULL DEFAULT '',
@@ -147,7 +261,6 @@ export function initDatabase({ dbPath, uploadDir }) {
     CREATE INDEX IF NOT EXISTS idx_sessions_token_hash ON sessions(token_hash);
     CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
     CREATE INDEX IF NOT EXISTS idx_trip_members_trip_id ON trip_members(trip_id);
-    CREATE INDEX IF NOT EXISTS idx_trip_exchange_rates_trip_id ON trip_exchange_rates(trip_id);
     CREATE INDEX IF NOT EXISTS idx_expenses_trip_id ON expenses(trip_id);
     CREATE INDEX IF NOT EXISTS idx_expense_splits_expense_id ON expense_splits(expense_id);
     CREATE INDEX IF NOT EXISTS idx_pool_transactions_trip_id ON pool_transactions(trip_id);
@@ -163,7 +276,12 @@ export function initDatabase({ dbPath, uploadDir }) {
   ensureColumn(db, 'expenses', 'original_currency', 'TEXT');
   ensureColumn(db, 'expenses', 'original_amount_cents', 'INTEGER');
   ensureColumn(db, 'expenses', 'exchange_rate', 'REAL NOT NULL DEFAULT 1.0');
+  ensureColumn(db, 'expenses', 'currency', 'TEXT');
   ensureColumn(db, 'expense_splits', 'original_amount_cents', 'INTEGER');
+  ensureColumn(db, 'pool_transactions', 'currency', 'TEXT');
+  ensureColumn(db, 'settlements', 'currency', 'TEXT');
+
+  migrateSeparateCurrencies(db);
 
   return db;
 }

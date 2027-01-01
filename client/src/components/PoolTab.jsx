@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { apiFetch } from '../api.js';
 import {
+  CURRENCY_OPTIONS,
   formatDateTime,
   formatMoney,
   getInitials,
@@ -28,17 +29,37 @@ export function PoolTab({
 }) {
   const [modalMode, setModalMode] = useState(null); // 'deposit' | 'refund' | null
 
-  const pool = poolData?.pool || {
-    totalDepositedCents: 0,
-    totalRefundedCents: 0,
-    totalSpentCents: 0,
-    balanceCents: 0,
-  };
-  const memberSummaries = poolData?.memberSummaries || [];
+  const poolCurrencies =
+    poolData?.currencies?.length > 0 ? poolData.currencies : [trip.currency];
+  const byCurrency = poolData?.byCurrency || {};
   const transactions = poolData?.transactions || [];
+  const activeTripCurrencies =
+    trip.summary?.currencies?.length > 0 ? trip.summary.currencies : [trip.currency];
+  const showCurBadge =
+    poolCurrencies.length > 1 ||
+    transactions.some((tx) => (tx.currency || trip.currency) !== trip.currency);
+
+  const memberSummariesByMember = useMemo(() => {
+    const out = new Map();
+    for (const m of members) {
+      const entries = [];
+      for (const cur of poolCurrencies) {
+        const ms = byCurrency[cur]?.memberSummaries?.find((x) => x.memberId === m.id);
+        if (
+          ms &&
+          (ms.depositedCents !== 0 || ms.refundedCents !== 0 || ms.netDepositedCents !== 0)
+        ) {
+          entries.push({ currency: cur, ...ms });
+        }
+      }
+      out.set(m.id, entries);
+    }
+    return out;
+  }, [members, poolCurrencies, byCurrency]);
 
   async function handleDelete(tx) {
-    if (!window.confirm(`Delete this ${tx.type} of ${formatMoney(tx.amountCents, trip.currency)}?`)) {
+    const cur = tx.currency || trip.currency;
+    if (!window.confirm(`Delete this ${tx.type} of ${formatMoney(tx.amountCents, cur)}?`)) {
       return;
     }
     try {
@@ -53,32 +74,48 @@ export function PoolTab({
   return (
     <div>
       <div className="summary-hero pool-hero">
-        <div>
-          <div className="summary-hero-label">Available Shared Pool</div>
-          <div className="summary-hero-val">
-            {formatMoney(pool.balanceCents, trip.currency)}
-          </div>
-        </div>
-        <div className="pool-breakdown-grid">
-          <div>
-            <div className="summary-hero-label">Deposited</div>
-            <div className="pool-breakdown-val">
-              {formatMoney(pool.totalDepositedCents, trip.currency)}
+        {poolCurrencies.map((cur) => {
+          const p = byCurrency[cur]?.pool || {
+            totalDepositedCents: 0,
+            totalRefundedCents: 0,
+            totalSpentCents: 0,
+            balanceCents: 0,
+          };
+          return (
+            <div key={cur} className="pool-hero-section">
+              <div>
+                <div className="summary-hero-label">
+                  {poolCurrencies.length > 1
+                    ? `Available Shared Pool (${cur})`
+                    : 'Available Shared Pool'}
+                </div>
+                <div className="summary-hero-val" id={`pool-hero-balance-${cur}`}>
+                  {formatMoney(p.balanceCents, cur)}
+                </div>
+              </div>
+              <div className="pool-breakdown-grid">
+                <div>
+                  <div className="summary-hero-label">Deposited</div>
+                  <div className="pool-breakdown-val">
+                    {formatMoney(p.totalDepositedCents, cur)}
+                  </div>
+                </div>
+                <div>
+                  <div className="summary-hero-label">Spent</div>
+                  <div className="pool-breakdown-val">
+                    {formatMoney(p.totalSpentCents, cur)}
+                  </div>
+                </div>
+                <div>
+                  <div className="summary-hero-label">Refunded</div>
+                  <div className="pool-breakdown-val">
+                    {formatMoney(p.totalRefundedCents, cur)}
+                  </div>
+                </div>
+              </div>
             </div>
-          </div>
-          <div>
-            <div className="summary-hero-label">Spent</div>
-            <div className="pool-breakdown-val">
-              {formatMoney(pool.totalSpentCents, trip.currency)}
-            </div>
-          </div>
-          <div>
-            <div className="summary-hero-label">Refunded</div>
-            <div className="pool-breakdown-val">
-              {formatMoney(pool.totalRefundedCents, trip.currency)}
-            </div>
-          </div>
-        </div>
+          );
+        })}
       </div>
 
       {canWrite && (
@@ -104,28 +141,56 @@ export function PoolTab({
 
       <div className="sub-heading">Member Pool Contributions</div>
       <div className="list-card" style={{ marginBottom: 20 }}>
-        {memberSummaries.map((ms) => (
-          <div key={ms.memberId} className="list-row">
-            <div className="avatar avatar-sm">{getInitials(ms.displayName)}</div>
-            <div className="row-main">
-              <div className="row-title" style={{ fontSize: '0.93rem' }}>
-                {ms.displayName}
-              </div>
-              <div className="row-sub">
-                <span>In: {formatMoney(ms.depositedCents, trip.currency)}</span>
-                {ms.refundedCents > 0 && (
-                  <span>Out: {formatMoney(ms.refundedCents, trip.currency)}</span>
+        {members.map((m) => {
+          const entries = memberSummariesByMember.get(m.id) || [];
+          return (
+            <div key={m.id} className="list-row">
+              <div className="avatar avatar-sm">{getInitials(m.displayName)}</div>
+              <div className="row-main">
+                <div className="row-title" style={{ fontSize: '0.93rem' }}>
+                  {m.displayName}
+                </div>
+                {entries.length === 0 ? (
+                  <div className="row-sub">
+                    <span>In: {formatMoney(0, poolCurrencies[0])}</span>
+                  </div>
+                ) : (
+                  <div className="row-sub" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 2 }}>
+                    {entries.map((e) => (
+                      <span key={e.currency}>
+                        In: {formatMoney(e.depositedCents, e.currency)}
+                        {e.refundedCents > 0 ? ` · Out: ${formatMoney(e.refundedCents, e.currency)}` : ''}
+                      </span>
+                    ))}
+                  </div>
                 )}
               </div>
-            </div>
-            <div className="row-right">
-              <div className={`amount ${ms.netDepositedCents > 0 ? 'amount-pos' : 'amount-zero'}`}>
-                {formatMoney(ms.netDepositedCents, trip.currency)}
+              <div className="row-right">
+                {entries.length === 0 ? (
+                  <div className="amount amount-zero">
+                    {formatMoney(0, poolCurrencies[0])}
+                  </div>
+                ) : (
+                  entries.map((e) => (
+                    <div
+                      key={e.currency}
+                      className={`amount ${
+                        e.netDepositedCents > 0
+                          ? 'amount-pos'
+                          : e.netDepositedCents < 0
+                          ? 'amount-neg'
+                          : 'amount-zero'
+                      }`}
+                    >
+                      {formatMoney(e.netDepositedCents, e.currency)}
+                    </div>
+                  ))
+                )}
+                <div className="row-time">Net in pool</div>
               </div>
-              <div className="row-time">Net in pool</div>
             </div>
-          </div>
-        ))}
+          );
+        })}
       </div>
 
       <div className="sub-heading">Pool History</div>
@@ -144,6 +209,7 @@ export function PoolTab({
         <div className="list-card">
           {transactions.map((tx) => {
             const isDeposit = tx.type === 'deposit';
+            const cur = tx.currency || trip.currency;
             return (
               <div key={tx.id} className="list-row">
                 <div className={`cat-icon ${isDeposit ? 'deposit' : 'refund'}`}>
@@ -154,6 +220,7 @@ export function PoolTab({
                     {isDeposit ? `${tx.memberName} deposited` : `Refunded to ${tx.memberName}`}
                   </div>
                   <div className="row-sub">
+                    {showCurBadge && <span className="badge badge-currency">{cur}</span>}
                     <span>{formatDateTime(tx.transactedAt)}</span>
                     {tx.note && <span>{tx.note}</span>}
                     {tx.receiptUrl && (
@@ -176,7 +243,7 @@ export function PoolTab({
                 <div className="row-right" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                   <div className={`amount ${isDeposit ? 'amount-pos' : 'amount-neg'}`}>
                     {isDeposit ? '+' : '-'}
-                    {formatMoney(tx.amountCents, trip.currency)}
+                    {formatMoney(tx.amountCents, cur)}
                   </div>
                   {canWrite && (
                     <button
@@ -200,6 +267,7 @@ export function PoolTab({
         <PoolTxModal
           trip={trip}
           members={members}
+          activeCurrencies={activeTripCurrencies}
           mode={modalMode}
           onClose={() => setModalMode(null)}
           onSaved={() => {
@@ -214,15 +282,21 @@ export function PoolTab({
   );
 }
 
-function PoolTxModal({ trip, members, mode, onClose, onSaved }) {
+function PoolTxModal({ trip, members, activeCurrencies = [], mode, onClose, onSaved }) {
   const isDeposit = mode === 'deposit';
   const [memberId, setMemberId] = useState(String(trip.myMemberId || members[0]?.id || ''));
+  const [currency, setCurrency] = useState(trip.currency);
   const [amountStr, setAmountStr] = useState('');
   const [transactedAt, setTransactedAt] = useState(toLocalDateTimeInput());
   const [note, setNote] = useState('');
   const [receiptFile, setReceiptFile] = useState(null);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
+
+  const usedOtherCurrencies = activeCurrencies.filter((c) => c !== trip.currency);
+  const otherCurrencies = CURRENCY_OPTIONS.filter(
+    (c) => c !== trip.currency && !usedOtherCurrencies.includes(c)
+  );
 
   async function handleSubmit(e) {
     e.preventDefault();
@@ -235,6 +309,7 @@ function PoolTxModal({ trip, members, mode, onClose, onSaved }) {
     const formData = new FormData();
     formData.set('memberId', memberId);
     formData.set('type', mode);
+    formData.set('currency', currency);
     formData.set('amountCents', String(amountCents));
     formData.set('transactedAt', transactedAt ? new Date(transactedAt).toISOString() : new Date().toISOString());
     formData.set('note', note.trim());
@@ -277,9 +352,34 @@ function PoolTxModal({ trip, members, mode, onClose, onSaved }) {
           </select>
         </div>
 
-        <div className="input-row two-col">
-          <div className="field">
-            <label htmlFor="pool-amount">Amount ({trip.currency})</label>
+        <div className="field">
+          <label htmlFor="pool-amount">Currency &amp; amount</label>
+          <div className="amount-currency-row">
+            <select
+              id="pool-currency"
+              className="select"
+              aria-label="Pool currency"
+              value={currency}
+              onChange={(e) => setCurrency(e.target.value)}
+            >
+              <option value={trip.currency}>{trip.currency}</option>
+              {usedOtherCurrencies.length > 0 && (
+                <optgroup label="Used in this trip">
+                  {usedOtherCurrencies.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              <optgroup label="Other currencies">
+                {otherCurrencies.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </optgroup>
+            </select>
             <input
               id="pool-amount"
               className="input amount"
@@ -292,17 +392,18 @@ function PoolTxModal({ trip, members, mode, onClose, onSaved }) {
               onChange={(e) => setAmountStr(e.target.value)}
             />
           </div>
-          <div className="field">
-            <label htmlFor="pool-datetime">Date &amp; time</label>
-            <input
-              id="pool-datetime"
-              className="input"
-              type="datetime-local"
-              required
-              value={transactedAt}
-              onChange={(e) => setTransactedAt(e.target.value)}
-            />
-          </div>
+        </div>
+
+        <div className="field">
+          <label htmlFor="pool-datetime">Date &amp; time</label>
+          <input
+            id="pool-datetime"
+            className="input"
+            type="datetime-local"
+            required
+            value={transactedAt}
+            onChange={(e) => setTransactedAt(e.target.value)}
+          />
         </div>
 
         <div className="field">

@@ -25,7 +25,6 @@ export function TripDetailView({
 }) {
   const [trip, setTrip] = useState(null);
   const [members, setMembers] = useState([]);
-  const [exchangeRates, setExchangeRates] = useState([]);
   const [expenses, setExpenses] = useState([]);
   const [poolData, setPoolData] = useState(null);
   const [balancesData, setBalancesData] = useState(null);
@@ -44,7 +43,6 @@ export function TripDetailView({
       ]);
       setTrip(tripRes.trip);
       setMembers(tripRes.members || []);
-      setExchangeRates(tripRes.exchangeRates || []);
       setExpenses(expRes.expenses || []);
       setPoolData(poolRes);
       setBalancesData(balRes);
@@ -110,7 +108,6 @@ export function TripDetailView({
         <ExpensesTab
           trip={trip}
           members={members}
-          exchangeRates={exchangeRates}
           expenses={expenses}
           poolTransactions={poolTransactions}
           canWrite={canWrite}
@@ -147,7 +144,6 @@ export function TripDetailView({
         <MembersTab
           trip={trip}
           members={members}
-          exchangeRates={exchangeRates}
           user={user}
           canWrite={canWrite}
           onReload={loadAll}

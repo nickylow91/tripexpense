@@ -1,9 +1,11 @@
 import express from 'express';
 import { requireAuth, requireTripAccess } from '../middleware/auth.js';
-import { calculateTripBalances } from '../services/accounting.js';
+import { calculateMultiCurrencyTripBalances } from '../services/accounting.js';
 import { asyncHandler, httpError, parsePositiveInt, parseTimestamp } from '../utils/http.js';
 
-function formatSettlement(row, memberMap) {
+const CURRENCY_RE = /^[A-Z0-9]{2,8}$/;
+
+function formatSettlement(row, memberMap, tripCurrency) {
   return {
     id: row.id,
     tripId: row.trip_id,
@@ -11,6 +13,7 @@ function formatSettlement(row, memberMap) {
     fromName: memberMap.get(row.from_member_id) || 'Unknown',
     toMemberId: row.to_member_id,
     toName: memberMap.get(row.to_member_id) || 'Unknown',
+    currency: row.currency || tripCurrency,
     amountCents: row.amount_cents,
     settledAt: row.settled_at,
     note: row.note || '',
@@ -46,21 +49,25 @@ export function createBalancesRouter({ db }) {
       .prepare('SELECT * FROM settlements WHERE trip_id = ? ORDER BY settled_at DESC, id DESC')
       .all(tripId);
 
-    const calc = calculateTripBalances({
+    const calc = calculateMultiCurrencyTripBalances({
       members,
       expenses,
       splits,
       poolTransactions,
       settlements,
       keyPayerMemberId: req.trip.key_payer_member_id ?? null,
+      defaultCurrency: req.trip.currency,
     });
 
     res.json({
-      pool: calc.pool,
+      currencies: calc.currencies,
+      defaultCurrency: req.trip.currency,
+      keyPayerMemberId: calc.keyPayerMemberId,
+      byCurrency: calc.byCurrency,
+      pool: calc.byCurrency[calc.currencies[0]]?.pool,
       members: calc.members,
       suggestedTransfers: calc.suggestedTransfers,
-      keyPayerMemberId: calc.keyPayerMemberId,
-      settlements: settlements.map((s) => formatSettlement(s, memberMap)),
+      settlements: settlements.map((s) => formatSettlement(s, memberMap, req.trip.currency)),
     });
   });
 
@@ -85,16 +92,24 @@ export function createBalancesRouter({ db }) {
         throw httpError(400, 'Both members must belong to this trip');
       }
 
+      const currency = String(req.body?.currency || req.trip.currency)
+        .trim()
+        .toUpperCase()
+        .slice(0, 8);
+      if (!CURRENCY_RE.test(currency)) {
+        throw httpError(400, 'Currency code must be 2–8 alphanumeric characters');
+      }
+
       const amountCents = parsePositiveInt(req.body?.amountCents, 'amountCents');
       const settledAt = parseTimestamp(req.body?.settledAt);
       const note = String(req.body?.note || '').trim().slice(0, 500);
 
       const info = db
         .prepare(
-          `INSERT INTO settlements (trip_id, from_member_id, to_member_id, amount_cents, settled_at, note, created_by)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO settlements (trip_id, from_member_id, to_member_id, currency, amount_cents, settled_at, note, created_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
         )
-        .run(tripId, fromMemberId, toMemberId, amountCents, settledAt, note, req.user.id);
+        .run(tripId, fromMemberId, toMemberId, currency, amountCents, settledAt, note, req.user.id);
 
       db.prepare("UPDATE trips SET updated_at = datetime('now') WHERE id = ?").run(tripId);
 
@@ -106,7 +121,7 @@ export function createBalancesRouter({ db }) {
         [toMember.id, toMember.display_name],
       ]);
 
-      res.status(201).json({ settlement: formatSettlement(row, memberMap) });
+      res.status(201).json({ settlement: formatSettlement(row, memberMap, req.trip.currency) });
     })
   );
 

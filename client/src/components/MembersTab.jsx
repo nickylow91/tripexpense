@@ -1,11 +1,9 @@
 import { useEffect, useState } from 'react';
 import { apiFetch } from '../api.js';
-import { CURRENCY_OPTIONS, formatRate, getInitials } from '../utils/format.js';
+import { CURRENCY_OPTIONS, getInitials } from '../utils/format.js';
 import { autoCopyAndShareInvite } from '../utils/share.js';
 import {
   DownloadIcon,
-  EditIcon,
-  GlobeIcon,
   LockIcon,
   PlusIcon,
   ShareIcon,
@@ -26,7 +24,6 @@ function suggestUsernameFromName(name) {
 export function MembersTab({
   trip,
   members,
-  exchangeRates = [],
   user,
   canWrite,
   onReload,
@@ -35,8 +32,6 @@ export function MembersTab({
 }) {
   const [showAdd, setShowAdd] = useState(false);
   const [assigningGuest, setAssigningGuest] = useState(null);
-  const [showRateModal, setShowRateModal] = useState(false);
-  const [editingRate, setEditingRate] = useState(null);
   const [inviteInfo, setInviteInfo] = useState(null);
   const [tripName, setTripName] = useState(trip.name);
   const [tripDesc, setTripDesc] = useState(trip.description || '');
@@ -110,19 +105,6 @@ export function MembersTab({
         url: data.inviteUrl,
         note: 'Share this one-time invitation link (valid for 7 days) so they can set their password:',
       });
-    } catch (err) {
-      notify(err.message, true);
-    }
-  }
-
-  async function handleDeleteRate(rate) {
-    if (!window.confirm(`Remove fixed rate for ${rate.currency}? Existing expenses keep their recorded rate.`)) {
-      return;
-    }
-    try {
-      await apiFetch(`/api/trips/${trip.id}/rates/${rate.currency}`, { method: 'DELETE' });
-      notify(`Removed ${rate.currency} fixed rate`);
-      onReload();
     } catch (err) {
       notify(err.message, true);
     }
@@ -283,82 +265,6 @@ export function MembersTab({
         })}
       </div>
 
-      {/* Fixed Exchange Rates Section */}
-      <div className="section-head" style={{ marginTop: 24, marginBottom: 10 }}>
-        <div>
-          <h2 style={{ fontSize: '1.08rem', display: 'flex', alignItems: 'center', gap: 7 }}>
-            <GlobeIcon size={18} /> Fixed Exchange Rates
-          </h2>
-          <p style={{ fontSize: '0.84rem' }}>
-            Agreed conversion rates into trip main currency (<strong>{trip.currency}</strong>).
-          </p>
-        </div>
-        {canWrite && (
-          <button
-            id="add-rate-btn"
-            type="button"
-            className="btn btn-secondary btn-sm"
-            onClick={() => {
-              setEditingRate(null);
-              setShowRateModal(true);
-            }}
-          >
-            <PlusIcon size={15} /> Add Rate
-          </button>
-        )}
-      </div>
-
-      {exchangeRates.length === 0 ? (
-        <div className="card" style={{ padding: '14px 16px', fontSize: '0.88rem', color: 'var(--ink-muted)' }}>
-          No fixed foreign currency rates saved yet. Add one here (e.g., 1 JPY = 0.0300 {trip.currency}) or when logging a foreign-currency expense.
-        </div>
-      ) : (
-        <div className="list-card">
-          {exchangeRates.map((r) => (
-            <div key={r.id} className="rate-row">
-              <div>
-                <div style={{ fontWeight: 700, fontSize: '0.96rem' }}>
-                  1 {r.currency} = <span className="mono">{formatRate(r.rateToBase)}</span> {trip.currency}
-                </div>
-                <div className="row-sub">
-                  {r.rateToBase < 0.2 && (
-                    <span>
-                      100 {r.currency} = {formatRate(r.rateToBase * 100)} {trip.currency}
-                    </span>
-                  )}
-                  {r.note && <span>{r.note}</span>}
-                </div>
-              </div>
-              {canWrite && (
-                <div style={{ display: 'flex', gap: 4 }}>
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-icon"
-                    style={{ minWidth: 36, minHeight: 36 }}
-                    aria-label={`Edit ${r.currency} rate`}
-                    onClick={() => {
-                      setEditingRate(r);
-                      setShowRateModal(true);
-                    }}
-                  >
-                    <EditIcon size={15} />
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-icon"
-                    style={{ color: 'var(--danger)', minWidth: 36, minHeight: 36 }}
-                    aria-label={`Delete ${r.currency} rate`}
-                    onClick={() => handleDeleteRate(r)}
-                  >
-                    <TrashIcon size={15} />
-                  </button>
-                </div>
-              )}
-            </div>
-          ))}
-        </div>
-      )}
-
       {canWrite && (
         <>
           <div className="sub-heading">Trip Settings</div>
@@ -377,7 +283,7 @@ export function MembersTab({
                   />
                 </div>
                 <div className="field">
-                  <label htmlFor="ts-currency">Main currency</label>
+                  <label htmlFor="ts-currency">Default currency</label>
                   <select
                     id="ts-currency"
                     className="select"
@@ -390,6 +296,9 @@ export function MembersTab({
                       </option>
                     ))}
                   </select>
+                  <span className="field-hint">
+                    Pre-selected currency for new expenses and pool deposits. Other currencies are tracked separately.
+                  </span>
                 </div>
               </div>
               <div className="field">
@@ -487,27 +396,6 @@ export function MembersTab({
         />
       )}
 
-      {showRateModal && (
-        <FixedRateModal
-          trip={trip}
-          rate={editingRate}
-          onClose={() => {
-            setShowRateModal(false);
-            setEditingRate(null);
-          }}
-          onSaved={(count) => {
-            setShowRateModal(false);
-            setEditingRate(null);
-            notify(
-              count > 0
-                ? `Fixed rate saved (${count} expense${count === 1 ? '' : 's'} recalculated)`
-                : 'Fixed rate saved'
-            );
-            onReload();
-          }}
-        />
-      )}
-
       {inviteInfo && (
         <InviteShareModal
           invite={inviteInfo}
@@ -516,136 +404,6 @@ export function MembersTab({
         />
       )}
     </div>
-  );
-}
-
-function FixedRateModal({ trip, rate, onClose, onSaved }) {
-  const isEdit = Boolean(rate);
-  const availableCurrencies = CURRENCY_OPTIONS.filter((c) => c !== trip.currency);
-  const [currency, setCurrency] = useState(rate?.currency || availableCurrencies[0] || 'USD');
-  const [rateStr, setRateStr] = useState(rate ? formatRate(rate.rateToBase) : '');
-  const [note, setNote] = useState(rate?.note || '');
-  const [recalculate, setRecalculate] = useState(false);
-  const [error, setError] = useState('');
-  const [saving, setSaving] = useState(false);
-
-  const numRate = Number(rateStr);
-
-  async function handleSubmit(e) {
-    e.preventDefault();
-    setError('');
-    if (!Number.isFinite(numRate) || numRate <= 0) {
-      setError('Exchange rate must be a positive number.');
-      return;
-    }
-    setSaving(true);
-    try {
-      const data = await apiFetch(`/api/trips/${trip.id}/rates/${currency}`, {
-        method: 'PUT',
-        json: {
-          rateToBase: numRate,
-          note: note.trim(),
-          recalculateExisting: isEdit && recalculate,
-        },
-      });
-      onSaved(data.recalculatedCount || 0);
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  return (
-    <ModalSheet
-      title={isEdit ? `Edit ${rate.currency} Rate` : 'Add Fixed Exchange Rate'}
-      onClose={onClose}
-      id="fixed-rate-modal"
-    >
-      <form className="form-stack" onSubmit={handleSubmit}>
-        {error && <div className="alert alert-error">{error}</div>}
-
-        <div className="input-row two-col">
-          <div className="field">
-            <label htmlFor="rate-currency">Foreign currency</label>
-            <select
-              id="rate-currency"
-              className="select"
-              disabled={isEdit}
-              value={currency}
-              onChange={(e) => setCurrency(e.target.value)}
-            >
-              {availableCurrencies.map((c) => (
-                <option key={c} value={c}>
-                  {c}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="field">
-            <label htmlFor="rate-value">
-              1 {currency} = ? {trip.currency}
-            </label>
-            <input
-              id="rate-value"
-              className="input mono"
-              type="number"
-              step="any"
-              min="0.000001"
-              placeholder="e.g., 0.0300"
-              required
-              autoFocus
-              value={rateStr}
-              onChange={(e) => setRateStr(e.target.value)}
-            />
-          </div>
-        </div>
-
-        {Number.isFinite(numRate) && numRate > 0 && (
-          <div className="alert alert-info">
-            <span>
-              1 {currency} = {formatRate(numRate)} {trip.currency}
-              {numRate < 0.2 ? ` · 100 ${currency} = ${formatRate(numRate * 100)} ${trip.currency}` : ''}
-              {` · 1 ${trip.currency} = ${formatRate(1 / numRate)} ${currency}`}
-            </span>
-          </div>
-        )}
-
-        <div className="field">
-          <label htmlFor="rate-note">Note (optional)</label>
-          <input
-            id="rate-note"
-            className="input"
-            type="text"
-            placeholder="e.g., Money changer rate before departure"
-            value={note}
-            onChange={(e) => setNote(e.target.value)}
-          />
-        </div>
-
-        {isEdit && (
-          <label style={{ display: 'flex', alignItems: 'center', gap: 9, cursor: 'pointer', fontSize: '0.9rem' }}>
-            <input
-              id="rate-recalc"
-              type="checkbox"
-              checked={recalculate}
-              onChange={(e) => setRecalculate(e.target.checked)}
-              style={{ width: 18, height: 18, accentColor: 'var(--primary)' }}
-            />
-            Recalculate all existing {currency} expenses using this new rate
-          </label>
-        )}
-
-        <div className="sheet-actions">
-          <button type="button" className="btn btn-secondary" onClick={onClose}>
-            Cancel
-          </button>
-          <button id="rate-submit-btn" type="submit" className="btn btn-primary" disabled={saving}>
-            {saving ? 'Saving…' : 'Save Fixed Rate'}
-          </button>
-        </div>
-      </form>
-    </ModalSheet>
   );
 }
 

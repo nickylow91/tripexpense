@@ -7,25 +7,6 @@ export class AccountingError extends Error {
 }
 
 /**
- * Convert a positive integer amount in original currency cents into trip base currency cents
- * using a positive finite exchange rate (1 originalCurrency = exchangeRate baseCurrency).
- */
-export function convertToBaseCents(originalAmountCents, exchangeRate) {
-  if (!Number.isInteger(originalAmountCents) || originalAmountCents <= 0) {
-    throw new AccountingError('Original amount must be a positive integer in cents');
-  }
-  const rate = Number(exchangeRate);
-  if (!Number.isFinite(rate) || rate <= 0) {
-    throw new AccountingError('Exchange rate must be a positive number');
-  }
-  const converted = Math.round(originalAmountCents * rate);
-  if (!Number.isSafeInteger(converted) || converted < 1) {
-    throw new AccountingError('Converted amount is too small (less than 0.01 in trip currency)');
-  }
-  return converted;
-}
-
-/**
  * Rescale an existing list of exact splits proportionally to match a new total amountCents,
  * preserving zero-cent entries at 0 and ensuring exact sum equality.
  */
@@ -173,81 +154,6 @@ export function computeSplits({ amountCents, splitType, splits }) {
       shareWeight,
     }))
     .sort((a, b) => a.memberId - b.memberId);
-}
-
-/**
- * Compute deterministic integer-cent splits in both trip base currency and expense original currency.
- * When splitType === 'exact' and splitCurrency === 'original', validates exact inputs against
- * originalAmountCents and proportionally converts them into amountCents with exact sum equality.
- */
-export function computeMultiCurrencySplits({
-  amountCents,
-  originalAmountCents,
-  splitType,
-  splits,
-  splitCurrency = 'base',
-}) {
-  if (!Number.isInteger(amountCents) || amountCents <= 0) {
-    throw new AccountingError('Amount must be a positive integer in cents');
-  }
-  const origTotal = Number.isInteger(originalAmountCents) ? originalAmountCents : amountCents;
-  if (!Number.isInteger(origTotal) || origTotal <= 0) {
-    throw new AccountingError('Original amount must be a positive integer in cents');
-  }
-
-  if (splitType === 'equal' || splitType === 'shares') {
-    const baseSplits = computeSplits({ amountCents, splitType, splits });
-    const origSplits =
-      origTotal === amountCents
-        ? baseSplits
-        : computeSplits({ amountCents: origTotal, splitType, splits });
-    const origByMember = new Map(origSplits.map((s) => [s.memberId, s.amountCents]));
-    return baseSplits.map((s) => ({
-      memberId: s.memberId,
-      amountCents: s.amountCents,
-      originalAmountCents: origByMember.get(s.memberId) ?? s.amountCents,
-      shareWeight: s.shareWeight,
-    }));
-  }
-
-  if (splitType !== 'exact') {
-    throw new AccountingError('Invalid split type');
-  }
-
-  const useOriginal = splitCurrency === 'original';
-  if (useOriginal) {
-    const origInputSplits = Array.isArray(splits)
-      ? splits.map((s) => ({
-          memberId: s?.memberId,
-          amountCents: s?.originalAmountCents ?? s?.amountCents,
-        }))
-      : splits;
-    const origSplits = computeSplits({
-      amountCents: origTotal,
-      splitType: 'exact',
-      splits: origInputSplits,
-    });
-    const baseSplits =
-      origTotal === amountCents ? origSplits : rescaleExactSplits(origSplits, amountCents);
-    const baseByMember = new Map(baseSplits.map((s) => [s.memberId, s.amountCents]));
-    return origSplits.map((s) => ({
-      memberId: s.memberId,
-      amountCents: baseByMember.get(s.memberId) ?? 0,
-      originalAmountCents: s.amountCents,
-      shareWeight: 1,
-    }));
-  }
-
-  const baseSplits = computeSplits({ amountCents, splitType: 'exact', splits });
-  const origSplits =
-    origTotal === amountCents ? baseSplits : rescaleExactSplits(baseSplits, origTotal);
-  const origByMember = new Map(origSplits.map((s) => [s.memberId, s.amountCents]));
-  return baseSplits.map((s) => ({
-    memberId: s.memberId,
-    amountCents: s.amountCents,
-    originalAmountCents: origByMember.get(s.memberId) ?? 0,
-    shareWeight: 1,
-  }));
 }
 
 /**
@@ -523,3 +429,147 @@ export function calculateTripBalances({
     keyPayerMemberId: keyPayer ? keyPayer.memberId : null,
   };
 }
+
+/**
+ * Deduplicate and sort currency codes, placing primaryCurrency first when present.
+ */
+export function sortCurrencies(currencies = [], primaryCurrency = null) {
+  const unique = new Set();
+  for (const c of currencies) {
+    const code = String(c || '').trim().toUpperCase();
+    if (code) unique.add(code);
+  }
+  const primary = primaryCurrency ? String(primaryCurrency).trim().toUpperCase() : null;
+  const list = Array.from(unique);
+  list.sort((a, b) => {
+    if (primary && a === primary && b !== primary) return -1;
+    if (primary && b === primary && a !== primary) return 1;
+    return a.localeCompare(b);
+  });
+  return list;
+}
+
+/**
+ * Compute completely independent per-currency balances, pool summaries, and suggested transfers
+ * with zero cross-currency conversion.
+ */
+export function calculateMultiCurrencyTripBalances({
+  members = [],
+  expenses = [],
+  splits = [],
+  poolTransactions = [],
+  settlements = [],
+  keyPayerMemberId = null,
+  defaultCurrency = 'MYR',
+}) {
+  const normalizeCur = (val) => {
+    const s = String(val || '').trim().toUpperCase();
+    return s || defaultCurrency;
+  };
+
+  const expenseCurrencyById = new Map();
+  const observedCurrencies = [];
+
+  const expByCur = new Map();
+  for (const exp of expenses) {
+    const cur = normalizeCur(exp.currency || exp.original_currency || defaultCurrency);
+    expenseCurrencyById.set(exp.id, cur);
+    observedCurrencies.push(cur);
+    if (!expByCur.has(cur)) expByCur.set(cur, []);
+    expByCur.get(cur).push(exp);
+  }
+
+  const splitsByCur = new Map();
+  for (const s of splits) {
+    const expId = s.expense_id ?? s.expenseId;
+    const cur = expenseCurrencyById.get(expId) || defaultCurrency;
+    if (!splitsByCur.has(cur)) splitsByCur.set(cur, []);
+    splitsByCur.get(cur).push(s);
+  }
+
+  const poolByCur = new Map();
+  for (const tx of poolTransactions) {
+    const cur = normalizeCur(tx.currency || defaultCurrency);
+    observedCurrencies.push(cur);
+    if (!poolByCur.has(cur)) poolByCur.set(cur, []);
+    poolByCur.get(cur).push(tx);
+  }
+
+  const settleByCur = new Map();
+  for (const st of settlements) {
+    const cur = normalizeCur(st.currency || defaultCurrency);
+    observedCurrencies.push(cur);
+    if (!settleByCur.has(cur)) settleByCur.set(cur, []);
+    settleByCur.get(cur).push(st);
+  }
+
+  const sorted = sortCurrencies(observedCurrencies, defaultCurrency);
+  const currencies = sorted.length > 0 ? sorted : [normalizeCur(defaultCurrency)];
+
+  const byCurrency = {};
+  const allSuggestedTransfers = [];
+  let resolvedKeyPayerId = null;
+
+  for (let i = 0; i < currencies.length; i += 1) {
+    const cur = currencies[i];
+    const curExpenses = expByCur.get(cur) || [];
+    const curSplits = splitsByCur.get(cur) || [];
+    const curPoolTxs = poolByCur.get(cur) || [];
+    const curSettlements = settleByCur.get(cur) || [];
+
+    const calc = calculateTripBalances({
+      members,
+      expenses: curExpenses,
+      splits: curSplits,
+      poolTransactions: curPoolTxs,
+      settlements: curSettlements,
+      keyPayerMemberId,
+    });
+
+    if (i === 0) {
+      resolvedKeyPayerId = calc.keyPayerMemberId;
+    }
+
+    const taggedTransfers = calc.suggestedTransfers.map((t) => ({ ...t, currency: cur }));
+    allSuggestedTransfers.push(...taggedTransfers);
+
+    const hasPoolActivity =
+      curPoolTxs.length > 0 ||
+      curExpenses.some((e) => Boolean(e.paid_from_pool ?? e.paidFromPool));
+    const hasExpenseActivity = curExpenses.length > 0;
+
+    byCurrency[cur] = {
+      currency: cur,
+      pool: calc.pool,
+      members: calc.members,
+      suggestedTransfers: taggedTransfers,
+      hasPoolActivity,
+      hasExpenseActivity,
+    };
+  }
+
+  const multiMembers = members.map((m) => {
+    const memberCurrencies = {};
+    for (const cur of currencies) {
+      const found = byCurrency[cur].members.find((mb) => mb.memberId === m.id);
+      if (found) memberCurrencies[cur] = found;
+    }
+    return {
+      memberId: m.id,
+      displayName: m.display_name ?? m.displayName,
+      userId: m.user_id ?? m.userId ?? null,
+      accessLevel: m.access_level ?? m.accessLevel ?? 'read',
+      currencies: memberCurrencies,
+    };
+  });
+
+  return {
+    currencies,
+    defaultCurrency: normalizeCur(defaultCurrency),
+    keyPayerMemberId: resolvedKeyPayerId,
+    byCurrency,
+    members: multiMembers,
+    suggestedTransfers: allSuggestedTransfers,
+  };
+}
+

@@ -6,14 +6,14 @@ A mobile-friendly, self-hosted group travel expense and shared pool tracker insp
 
 - **Group Travel Expense Tracking**: Log what each expense was for, choose from **12 visual receipt category icons** (Food, Drinks, Transport, Flight, Stay, Activities, Tickets, Groceries, Shopping, Fuel, Health, Other), record amount, exact **date & time**, notes, payer (member or **Shared Pool**), and **Equal / Exact / Shares** splits with integer-cent math.
 - **Unified Timeline (Expenses + Pool Deposits)**: The **Expenses** tab displays both spending and pool deposit/refund transactions chronologically in one feed with **All / Expenses / Deposits** filter pills (deposits never inflate `Total Spending`).
-- **Per-Expense Currencies & Fixed Exchange Rates**: Record expenses in any currency while automatically converting totals and splits into the trip's main currency. Define agreed fixed exchange rates per trip (`1 JPY = 0.0300 MYR`, etc.) and optionally recalculate existing expenses when updating a rate.
+- **Separate Multi-Currency Ledgers**: Record expenses, shared pool deposits, and settlements in any currency (e.g., `JPY`, `MYR`, `USD`) within the same trip. Each currency is tracked separately across totals, pool balances, member balances, and settlements with zero automatic conversion.
 - **Shared Money Pool & Member Contribution Breakdown**: Record cash deposits into and refunds from the shared pool. In **Balances**, tap any member row to inspect their complete deposit/refund list with exact dates, notes, proof photos, and direct expenses paid.
 - **Key Payer (Main Collector) Settlement Mode**: Optionally select a **Key Payer** per trip (in **Balances** or **Trip Settings**). New expenses default `Paid by` to them, and everyone who owes pays back directly to the Key Payer instead of cross-member transfer chains.
 - **Instant Camera & Gallery Receipt Uploads**: Tap **Take Photo** (`capture="environment"`) for instant mobile camera capture or **Gallery / File** to pick an existing photo, with live thumbnail preview, client-side downscaling, magic-byte validation, `/data/uploads/` persistence, and full-screen lightbox viewing.
 - **App-Like Navigation & PWA**: Proper URL + History API routing and modal back-stack handling mean pressing hardware/swipe/browser **Back** closes open dialogs, steps through tabs, and returns to the previous screen inside the app instead of exiting. Installable as a standalone web app on **iOS** and **Android** via *Add to Home Screen* (`manifest.webmanifest` + app icons).
 - **Shareable Invite Links & Phone Quick Share**: No SMTP server required. Creating a user (including replacing a guest member in-place to preserve all expenses and balances) or tapping the **Share** icon generates a one-time 7-day invite link (`/?invite=<token>`), automatically copies it to your clipboard, and opens your phone's **Quick Share** sheet (with one-tap **WhatsApp** and **Telegram** links as fallback).
 - **First-Run Web Setup & Access Levels**: Every route and receipt requires login. On first launch, the web app prompts you directly to set the administrator password. Assign per-trip **Write** or **Read Only** permissions (plus optional unlinked **Guest** participants).
-- **CSV Export**: Download a spreadsheet-safe UTF-8 CSV ledger including original currency, original amount, exchange rate, and converted trip currency amount.
+- **CSV Export**: Download a spreadsheet-safe UTF-8 CSV ledger with separate `Currency` and `Amount` columns for every expense, pool transaction, and settlement.
 - **Zero Native Addons**: Built with Node.js 22's built-in `node:sqlite` and `node:crypto` (`scrypt` + opaque hashed sessions) for fast, reliable `linux/arm64` and `linux/amd64` Docker builds.
 
 ---
@@ -128,7 +128,7 @@ If your self-hosted TripExpense server sits behind **Cloudflare Zero Trust Acces
 
 All application data lives inside the single `/data` volume:
 
-- `/data/tripexpense.db` — SQLite database (users, sessions, trips, key payer setting, fixed exchange rates, expenses, splits, pool history, settlements, invitations)
+- `/data/tripexpense.db` — SQLite database (users, sessions, trips, key payer setting, expenses, splits, pool history, settlements, invitations)
 - `/data/uploads/` — Uploaded receipt photos
 
 Back up the `tripexpense_data` Docker volume to preserve your complete expense history and receipts.

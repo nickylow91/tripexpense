@@ -7,7 +7,6 @@ import {
   formatDateHeading,
   formatDateTime,
   formatMoney,
-  formatRate,
   formatTime,
   getCategoryLabel,
   getLocalDateKey,
@@ -32,7 +31,6 @@ import { ReceiptPicker } from './ReceiptPicker.jsx';
 export function ExpensesTab({
   trip,
   members,
-  exchangeRates = [],
   expenses,
   poolTransactions = [],
   canWrite,
@@ -42,6 +40,7 @@ export function ExpensesTab({
 }) {
   const [search, setSearch] = useState('');
   const [typeFilter, setTypeFilter] = useState('all'); // 'all' | 'expenses' | 'pool'
+  const [currencyFilter, setCurrencyFilter] = useState('all');
   const [categoryFilter, setCategoryFilter] = useState('all');
   const [payerFilter, setPayerFilter] = useState('all');
   const [selectedExpense, setSelectedExpense] = useState(null);
@@ -49,12 +48,25 @@ export function ExpensesTab({
   const [editingExpense, setEditingExpense] = useState(null);
   const [showAdd, setShowAdd] = useState(false);
 
+  const summary = trip.summary || {};
+  const activeCurrencies =
+    summary.currencies?.length > 0 ? summary.currencies : [trip.currency];
+  const spendingByCurrency = summary.spendingByCurrency || [];
+  const poolByCurrency = summary.poolByCurrency || [];
+  const showCurBadge = activeCurrencies.length > 1;
+  const activeCurFilter =
+    currencyFilter !== 'all' && activeCurrencies.includes(currencyFilter)
+      ? currencyFilter
+      : 'all';
+
   const unified = useMemo(() => {
     const q = search.trim().toLowerCase();
     const entries = [];
 
     if (typeFilter !== 'pool') {
       for (const e of expenses) {
+        const expCur = e.currency || trip.currency;
+        if (activeCurFilter !== 'all' && expCur !== activeCurFilter) continue;
         if (categoryFilter !== 'all' && e.category !== categoryFilter) continue;
         if (payerFilter === 'pool' && !e.paidFromPool) continue;
         if (
@@ -65,7 +77,7 @@ export function ExpensesTab({
           continue;
         }
         if (q) {
-          const hay = `${e.title} ${e.notes || ''} ${e.category} ${e.paidByName} ${e.originalCurrency || ''}`.toLowerCase();
+          const hay = `${e.title} ${e.notes || ''} ${e.category} ${e.paidByName} ${expCur}`.toLowerCase();
           if (!hay.includes(q)) continue;
         }
         entries.push({
@@ -81,13 +93,15 @@ export function ExpensesTab({
 
     if (typeFilter !== 'expenses' && categoryFilter === 'all') {
       for (const tx of poolTransactions) {
+        const txCur = tx.currency || trip.currency;
+        if (activeCurFilter !== 'all' && txCur !== activeCurFilter) continue;
         if (payerFilter === 'pool' && tx.type !== 'refund') continue;
         if (payerFilter !== 'all' && payerFilter !== 'pool' && String(tx.memberId) !== payerFilter) {
           continue;
         }
         if (q) {
           const typeLabel = tx.type === 'deposit' ? 'pool deposit' : 'pool refund';
-          const hay = `${typeLabel} ${tx.memberName} ${tx.note || ''}`.toLowerCase();
+          const hay = `${typeLabel} ${tx.memberName} ${tx.note || ''} ${txCur}`.toLowerCase();
           if (!hay.includes(q)) continue;
         }
         entries.push({
@@ -103,7 +117,7 @@ export function ExpensesTab({
 
     entries.sort((a, b) => b.sortTs - a.sortTs || b.id - a.id);
     return entries;
-  }, [expenses, poolTransactions, search, typeFilter, categoryFilter, payerFilter]);
+  }, [expenses, poolTransactions, trip.currency, search, typeFilter, activeCurFilter, categoryFilter, payerFilter]);
 
   const grouped = useMemo(() => {
     const groups = new Map();
@@ -117,7 +131,6 @@ export function ExpensesTab({
     return Array.from(groups.values());
   }, [unified]);
 
-  const summary = trip.summary || {};
   const hasAnyRecord = expenses.length > 0 || poolTransactions.length > 0;
 
   async function handleDelete(exp) {
@@ -133,7 +146,8 @@ export function ExpensesTab({
   }
 
   async function handleDeletePoolTx(tx) {
-    if (!window.confirm(`Delete this ${tx.type} of ${formatMoney(tx.amountCents, trip.currency)}?`)) {
+    const cur = tx.currency || trip.currency;
+    if (!window.confirm(`Delete this ${tx.type} of ${formatMoney(tx.amountCents, cur)}?`)) {
       return;
     }
     try {
@@ -149,17 +163,55 @@ export function ExpensesTab({
   return (
     <div>
       <div className="summary-hero">
-        <div>
+        <div className="summary-hero-col">
           <div className="summary-hero-label">Total Spending</div>
-          <div className="summary-hero-val" id="hero-total-spending">
-            {formatMoney(summary.totalExpenseCents || 0, trip.currency)}
-          </div>
+          {spendingByCurrency.length === 0 ? (
+            <div className="summary-hero-val" id="hero-total-spending">
+              {formatMoney(0, trip.currency)}
+            </div>
+          ) : (
+            <div id="hero-total-spending">
+              <div className="summary-hero-val">
+                {formatMoney(
+                  spendingByCurrency[0].totalExpenseCents,
+                  spendingByCurrency[0].currency
+                )}
+              </div>
+              {spendingByCurrency.length > 1 && (
+                <div className="hero-extra-currencies">
+                  {spendingByCurrency.slice(1).map((item) => (
+                    <div key={item.currency} className="hero-extra-cur">
+                      + {formatMoney(item.totalExpenseCents, item.currency)}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
-        <div>
+        <div className="summary-hero-col summary-hero-divider">
           <div className="summary-hero-label">Shared Pool Balance</div>
-          <div className="summary-hero-val" id="hero-pool-balance">
-            {formatMoney(summary.poolBalanceCents || 0, trip.currency)}
-          </div>
+          {poolByCurrency.length === 0 ? (
+            <div className="summary-hero-val" id="hero-pool-balance">
+              {formatMoney(0, trip.currency)}
+            </div>
+          ) : (
+            <div id="hero-pool-balance">
+              <div className="summary-hero-val">
+                {formatMoney(poolByCurrency[0].balanceCents, poolByCurrency[0].currency)}
+              </div>
+              {poolByCurrency.length > 1 && (
+                <div className="hero-extra-currencies">
+                  {poolByCurrency.slice(1).map((item) => (
+                    <div key={item.currency} className="hero-extra-cur">
+                      {item.balanceCents >= 0 ? '+ ' : ''}
+                      {formatMoney(item.balanceCents, item.currency)}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
@@ -182,6 +234,34 @@ export function ExpensesTab({
           </button>
         ))}
       </div>
+
+      {activeCurrencies.length > 1 && (
+        <div className="filter-pills" role="tablist" aria-label="Currency filter">
+          <button
+            id="currency-filter-all"
+            type="button"
+            role="tab"
+            aria-selected={activeCurFilter === 'all'}
+            className={`filter-pill ${activeCurFilter === 'all' ? 'active' : ''}`}
+            onClick={() => setCurrencyFilter('all')}
+          >
+            All currencies
+          </button>
+          {activeCurrencies.map((cur) => (
+            <button
+              key={cur}
+              id={`currency-filter-${cur}`}
+              type="button"
+              role="tab"
+              aria-selected={activeCurFilter === cur}
+              className={`filter-pill ${activeCurFilter === cur ? 'active' : ''}`}
+              onClick={() => setCurrencyFilter(cur)}
+            >
+              {cur}
+            </button>
+          ))}
+        </div>
+      )}
 
       <div className="filter-bar">
         <div className="search-input-wrap">
@@ -257,6 +337,7 @@ export function ExpensesTab({
                 if (item.entryType === 'pool') {
                   const tx = item.data;
                   const isDeposit = tx.type === 'deposit';
+                  const txCur = tx.currency || trip.currency;
                   return (
                     <button
                       key={item.key}
@@ -276,6 +357,7 @@ export function ExpensesTab({
                           <span className={`badge ${isDeposit ? 'badge-pool' : 'badge-amber'}`}>
                             {isDeposit ? 'Pool Deposit' : 'Pool Refund'}
                           </span>
+                          {showCurBadge && <span className="badge badge-currency">{txCur}</span>}
                           {tx.note && <span>{tx.note}</span>}
                           {tx.receiptUrl && (
                             <span className="badge badge-neutral" title="Proof attached">
@@ -287,7 +369,7 @@ export function ExpensesTab({
                       <div className="row-right">
                         <div className={`amount ${isDeposit ? 'amount-pos' : 'amount-neg'}`}>
                           {isDeposit ? '+' : '-'}
-                          {formatMoney(tx.amountCents, trip.currency)}
+                          {formatMoney(tx.amountCents, txCur)}
                         </div>
                         <div className="row-time">{formatTime(tx.transactedAt)}</div>
                       </div>
@@ -296,8 +378,7 @@ export function ExpensesTab({
                 }
 
                 const exp = item.data;
-                const isForeign =
-                  exp.originalCurrency && exp.originalCurrency !== trip.currency;
+                const expCur = exp.currency || trip.currency;
                 return (
                   <button
                     key={item.key}
@@ -312,6 +393,7 @@ export function ExpensesTab({
                     <div className="row-main">
                       <div className="row-title">{exp.title}</div>
                       <div className="row-sub">
+                        {showCurBadge && <span className="badge badge-currency">{expCur}</span>}
                         <span>
                           Paid by{' '}
                           <strong style={{ color: exp.paidFromPool ? 'var(--pool)' : 'var(--ink)' }}>
@@ -330,12 +412,7 @@ export function ExpensesTab({
                       </div>
                     </div>
                     <div className="row-right">
-                      <div className="amount">{formatMoney(exp.amountCents, trip.currency)}</div>
-                      {isForeign && (
-                        <div className="orig-amount-sub">
-                          {formatMoney(exp.originalAmountCents, exp.originalCurrency)}
-                        </div>
-                      )}
+                      <div className="amount">{formatMoney(exp.amountCents, expCur)}</div>
                       <div className="row-time">{formatTime(exp.spentAt)}</div>
                     </div>
                   </button>
@@ -358,176 +435,162 @@ export function ExpensesTab({
         </button>
       )}
 
-      {selectedPoolTx && (
-        <ModalSheet
-          title={selectedPoolTx.type === 'deposit' ? 'Pool Deposit' : 'Pool Refund'}
-          onClose={() => setSelectedPoolTx(null)}
-          id="pool-detail-modal"
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 14 }}>
-            <div
-              className={`cat-icon ${selectedPoolTx.type === 'deposit' ? 'deposit' : 'refund'}`}
-              style={{ width: 36, height: 36 }}
-            >
-              {selectedPoolTx.type === 'deposit' ? <ArrowDownLeftIcon size={18} /> : <ArrowUpRightIcon size={18} />}
-            </div>
-            <span className={`badge ${selectedPoolTx.type === 'deposit' ? 'badge-pool' : 'badge-amber'}`}>
-              {selectedPoolTx.type === 'deposit' ? 'Pool Deposit' : 'Pool Refund'}
-            </span>
-          </div>
-
-          <div className="detail-grid">
-            <div className="detail-box">
-              <div className="mini-stat-label">Amount ({trip.currency})</div>
+      {selectedPoolTx && (() => {
+        const txCur = selectedPoolTx.currency || trip.currency;
+        return (
+          <ModalSheet
+            title={selectedPoolTx.type === 'deposit' ? 'Pool Deposit' : 'Pool Refund'}
+            onClose={() => setSelectedPoolTx(null)}
+            id="pool-detail-modal"
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 14 }}>
               <div
-                className={`mini-stat-value amount ${
-                  selectedPoolTx.type === 'deposit' ? 'amount-pos' : 'amount-neg'
-                }`}
+                className={`cat-icon ${selectedPoolTx.type === 'deposit' ? 'deposit' : 'refund'}`}
+                style={{ width: 36, height: 36 }}
               >
-                {selectedPoolTx.type === 'deposit' ? '+' : '-'}
-                {formatMoney(selectedPoolTx.amountCents, trip.currency)}
+                {selectedPoolTx.type === 'deposit' ? <ArrowDownLeftIcon size={18} /> : <ArrowUpRightIcon size={18} />}
+              </div>
+              <span className={`badge ${selectedPoolTx.type === 'deposit' ? 'badge-pool' : 'badge-amber'}`}>
+                {selectedPoolTx.type === 'deposit' ? 'Pool Deposit' : 'Pool Refund'}
+              </span>
+            </div>
+
+            <div className="detail-grid">
+              <div className="detail-box">
+                <div className="mini-stat-label">Amount ({txCur})</div>
+                <div
+                  className={`mini-stat-value amount ${
+                    selectedPoolTx.type === 'deposit' ? 'amount-pos' : 'amount-neg'
+                  }`}
+                >
+                  {selectedPoolTx.type === 'deposit' ? '+' : '-'}
+                  {formatMoney(selectedPoolTx.amountCents, txCur)}
+                </div>
+              </div>
+              <div className="detail-box">
+                <div className="mini-stat-label">Member</div>
+                <div className="mini-stat-value">{selectedPoolTx.memberName}</div>
+              </div>
+              <div className="detail-box" style={{ gridColumn: '1 / -1' }}>
+                <div className="mini-stat-label">Date &amp; Time</div>
+                <div style={{ fontSize: '0.9rem', fontWeight: 600, marginTop: 3 }}>
+                  {formatDateTime(selectedPoolTx.transactedAt)}
+                </div>
               </div>
             </div>
-            <div className="detail-box">
-              <div className="mini-stat-label">Member</div>
-              <div className="mini-stat-value">{selectedPoolTx.memberName}</div>
-            </div>
-            <div className="detail-box" style={{ gridColumn: '1 / -1' }}>
-              <div className="mini-stat-label">Date &amp; Time</div>
-              <div style={{ fontSize: '0.9rem', fontWeight: 600, marginTop: 3 }}>
-                {formatDateTime(selectedPoolTx.transactedAt)}
+
+            {selectedPoolTx.note && (
+              <div className="field" style={{ marginBottom: 14 }}>
+                <span className="field-label">Note</span>
+                <p style={{ margin: 0, fontSize: '0.92rem', color: 'var(--ink-muted)' }}>
+                  {selectedPoolTx.note}
+                </p>
               </div>
-            </div>
-          </div>
+            )}
 
-          {selectedPoolTx.note && (
-            <div className="field" style={{ marginBottom: 14 }}>
-              <span className="field-label">Note</span>
-              <p style={{ margin: 0, fontSize: '0.92rem', color: 'var(--ink-muted)' }}>
-                {selectedPoolTx.note}
-              </p>
-            </div>
-          )}
+            {selectedPoolTx.receiptUrl && (
+              <div className="field">
+                <span className="field-label">Transfer proof</span>
+                <img
+                  src={selectedPoolTx.receiptUrl}
+                  alt={`Proof for ${selectedPoolTx.memberName}`}
+                  className="receipt-thumb"
+                  onClick={() =>
+                    onViewReceipt({
+                      src: selectedPoolTx.receiptUrl,
+                      title:
+                        selectedPoolTx.type === 'deposit'
+                          ? `Deposit by ${selectedPoolTx.memberName}`
+                          : `Refund to ${selectedPoolTx.memberName}`,
+                    })
+                  }
+                />
+              </div>
+            )}
 
-          {selectedPoolTx.receiptUrl && (
-            <div className="field">
-              <span className="field-label">Transfer proof</span>
-              <img
-                src={selectedPoolTx.receiptUrl}
-                alt={`Proof for ${selectedPoolTx.memberName}`}
-                className="receipt-thumb"
-                onClick={() =>
-                  onViewReceipt({
-                    src: selectedPoolTx.receiptUrl,
-                    title:
-                      selectedPoolTx.type === 'deposit'
-                        ? `Deposit by ${selectedPoolTx.memberName}`
-                        : `Refund to ${selectedPoolTx.memberName}`,
-                  })
-                }
-              />
-            </div>
-          )}
-
-          <div className="sheet-actions">
-            {canWrite && (
+            <div className="sheet-actions">
+              {canWrite && (
+                <button
+                  type="button"
+                  className="btn btn-danger-soft"
+                  onClick={() => handleDeletePoolTx(selectedPoolTx)}
+                >
+                  <TrashIcon size={16} /> Delete
+                </button>
+              )}
               <button
                 type="button"
-                className="btn btn-danger-soft"
-                onClick={() => handleDeletePoolTx(selectedPoolTx)}
+                className="btn btn-secondary"
+                onClick={() => setSelectedPoolTx(null)}
               >
-                <TrashIcon size={16} /> Delete
+                Close
               </button>
+            </div>
+          </ModalSheet>
+        );
+      })()}
+
+      {selectedExpense && (() => {
+        const expCur = selectedExpense.currency || trip.currency;
+        return (
+          <ModalSheet
+            title={selectedExpense.title}
+            onClose={() => setSelectedExpense(null)}
+            id="expense-detail-modal"
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 14 }}>
+              <div className={`cat-icon cat-${selectedExpense.category || 'other'}`} style={{ width: 36, height: 36 }}>
+                <CategoryIcon category={selectedExpense.category} size={18} />
+              </div>
+              <span className="badge badge-neutral">{getCategoryLabel(selectedExpense.category)}</span>
+              {selectedExpense.paidFromPool && (
+                <span className="badge badge-pool">Paid from Shared Pool</span>
+              )}
+            </div>
+
+            <div className="detail-grid">
+              <div className="detail-box">
+                <div className="mini-stat-label">Amount ({expCur})</div>
+                <div className="mini-stat-value amount">
+                  {formatMoney(selectedExpense.amountCents, expCur)}
+                </div>
+              </div>
+              <div className="detail-box">
+                <div className="mini-stat-label">Paid By</div>
+                <div
+                  className="mini-stat-value"
+                  style={{ color: selectedExpense.paidFromPool ? 'var(--pool)' : 'var(--ink)' }}
+                >
+                  {selectedExpense.paidByName}
+                </div>
+              </div>
+              <div className="detail-box">
+                <div className="mini-stat-label">Date &amp; Time</div>
+                <div style={{ fontSize: '0.88rem', fontWeight: 600, marginTop: 3 }}>
+                  {formatDateTime(selectedExpense.spentAt)}
+                </div>
+              </div>
+              <div className="detail-box">
+                <div className="mini-stat-label">Split Mode</div>
+                <div style={{ fontSize: '0.88rem', fontWeight: 600, marginTop: 3, textTransform: 'capitalize' }}>
+                  {selectedExpense.splitType}
+                </div>
+              </div>
+            </div>
+
+            {selectedExpense.notes && (
+              <div className="field" style={{ marginBottom: 14 }}>
+                <span className="field-label">Notes</span>
+                <p style={{ margin: 0, fontSize: '0.92rem', color: 'var(--ink-muted)' }}>
+                  {selectedExpense.notes}
+                </p>
+              </div>
             )}
-            <button
-              type="button"
-              className="btn btn-secondary"
-              onClick={() => setSelectedPoolTx(null)}
-            >
-              Close
-            </button>
-          </div>
-        </ModalSheet>
-      )}
 
-      {selectedExpense && (
-        <ModalSheet
-          title={selectedExpense.title}
-          onClose={() => setSelectedExpense(null)}
-          id="expense-detail-modal"
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 14 }}>
-            <div className={`cat-icon cat-${selectedExpense.category || 'other'}`} style={{ width: 36, height: 36 }}>
-              <CategoryIcon category={selectedExpense.category} size={18} />
-            </div>
-            <span className="badge badge-neutral">{getCategoryLabel(selectedExpense.category)}</span>
-            {selectedExpense.paidFromPool && (
-              <span className="badge badge-pool">Paid from Shared Pool</span>
-            )}
-          </div>
-
-          <div className="detail-grid">
-            <div className="detail-box">
-              <div className="mini-stat-label">Amount ({trip.currency})</div>
-              <div className="mini-stat-value amount">
-                {formatMoney(selectedExpense.amountCents, trip.currency)}
-              </div>
-              {selectedExpense.originalCurrency &&
-                selectedExpense.originalCurrency !== trip.currency && (
-                  <div style={{ fontSize: '0.78rem', color: 'var(--primary)', marginTop: 3 }}>
-                    {formatMoney(
-                      selectedExpense.originalAmountCents,
-                      selectedExpense.originalCurrency
-                    )}{' '}
-                    @ {formatRate(selectedExpense.exchangeRate)}
-                  </div>
-                )}
-            </div>
-            <div className="detail-box">
-              <div className="mini-stat-label">Paid By</div>
-              <div
-                className="mini-stat-value"
-                style={{ color: selectedExpense.paidFromPool ? 'var(--pool)' : 'var(--ink)' }}
-              >
-                {selectedExpense.paidByName}
-              </div>
-            </div>
-            <div className="detail-box">
-              <div className="mini-stat-label">Date &amp; Time</div>
-              <div style={{ fontSize: '0.88rem', fontWeight: 600, marginTop: 3 }}>
-                {formatDateTime(selectedExpense.spentAt)}
-              </div>
-            </div>
-            <div className="detail-box">
-              <div className="mini-stat-label">Split Mode</div>
-              <div style={{ fontSize: '0.88rem', fontWeight: 600, marginTop: 3, textTransform: 'capitalize' }}>
-                {selectedExpense.splitType}
-              </div>
-            </div>
-          </div>
-
-          {selectedExpense.notes && (
             <div className="field" style={{ marginBottom: 14 }}>
-              <span className="field-label">Notes</span>
-              <p style={{ margin: 0, fontSize: '0.92rem', color: 'var(--ink-muted)' }}>
-                {selectedExpense.notes}
-              </p>
-            </div>
-          )}
-
-          <div className="field" style={{ marginBottom: 14 }}>
-            <span className="field-label">
-              {selectedExpense.originalCurrency &&
-              selectedExpense.originalCurrency !== trip.currency
-                ? 'Split breakdown'
-                : `Split breakdown (${trip.currency})`}
-            </span>
-            <div className="list-card" style={{ boxShadow: 'none' }}>
-              {selectedExpense.splits.map((s) => {
-                const isForeignExp =
-                  selectedExpense.originalCurrency &&
-                  selectedExpense.originalCurrency !== trip.currency;
-                return (
+              <span className="field-label">Split breakdown ({expCur})</span>
+              <div className="list-card" style={{ boxShadow: 'none' }}>
+                {selectedExpense.splits.map((s) => (
                   <div key={s.memberId} className="list-row" style={{ padding: '10px 13px' }}>
                     <div className="row-main">
                       <div className="row-title" style={{ fontSize: '0.92rem' }}>
@@ -542,71 +605,64 @@ export function ExpensesTab({
                     </div>
                     <div className="row-right">
                       <div className="amount" style={{ fontSize: '0.92rem' }}>
-                        {formatMoney(s.amountCents, trip.currency)}
+                        {formatMoney(s.amountCents, expCur)}
                       </div>
-                      {isForeignExp && (
-                        <div className="orig-amount-sub">
-                          {formatMoney(
-                            s.originalAmountCents ?? s.amountCents,
-                            selectedExpense.originalCurrency
-                          )}
-                        </div>
-                      )}
                     </div>
                   </div>
-                );
-              })}
+                ))}
+              </div>
             </div>
-          </div>
 
-          {selectedExpense.receiptUrl && (
-            <div className="field">
-              <span className="field-label">Receipt photo</span>
-              <img
-                src={selectedExpense.receiptUrl}
-                alt={`Receipt for ${selectedExpense.title}`}
-                className="receipt-thumb"
-                onClick={() =>
-                  onViewReceipt({
-                    src: selectedExpense.receiptUrl,
-                    title: selectedExpense.title,
-                  })
-                }
-              />
-            </div>
-          )}
+            {selectedExpense.receiptUrl && (
+              <div className="field">
+                <span className="field-label">Receipt photo</span>
+                <img
+                  src={selectedExpense.receiptUrl}
+                  alt={`Receipt for ${selectedExpense.title}`}
+                  className="receipt-thumb"
+                  onClick={() =>
+                    onViewReceipt({
+                      src: selectedExpense.receiptUrl,
+                      title: selectedExpense.title,
+                    })
+                  }
+                />
+              </div>
+            )}
 
-          {canWrite && (
-            <div className="sheet-actions">
-              <button
-                type="button"
-                className="btn btn-danger-soft"
-                onClick={() => handleDelete(selectedExpense)}
-              >
-                <TrashIcon size={16} /> Delete
-              </button>
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => {
-                  const exp = selectedExpense;
-                  setSelectedExpense(null);
-                  setEditingExpense(exp);
-                }}
-              >
-                <EditIcon size={16} /> Edit
-              </button>
-            </div>
-          )}
-        </ModalSheet>
-      )}
+            {canWrite && (
+              <div className="sheet-actions">
+                <button
+                  type="button"
+                  className="btn btn-danger-soft"
+                  onClick={() => handleDelete(selectedExpense)}
+                >
+                  <TrashIcon size={16} /> Delete
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => {
+                    const exp = selectedExpense;
+                    setSelectedExpense(null);
+                    setEditingExpense(exp);
+                  }}
+                >
+                  <EditIcon size={16} /> Edit
+                </button>
+              </div>
+            )}
+          </ModalSheet>
+        );
+      })()}
 
       {(showAdd || editingExpense) && (
         <ExpenseFormModal
           trip={trip}
           members={members}
-          exchangeRates={exchangeRates}
           expense={editingExpense}
+          activeCurrencies={activeCurrencies}
+          poolByCurrency={poolByCurrency}
           onClose={() => {
             setShowAdd(false);
             setEditingExpense(null);
@@ -666,36 +722,29 @@ function distributeProportional(targetTotalCents, items) {
   return out;
 }
 
-function ExpenseFormModal({ trip, members, exchangeRates = [], expense, onClose, onSaved }) {
+function ExpenseFormModal({
+  trip,
+  members,
+  expense,
+  activeCurrencies = [],
+  poolByCurrency = [],
+  onClose,
+  onSaved,
+}) {
   const isEdit = Boolean(expense);
-  const rateMap = useMemo(() => {
-    const m = new Map();
-    for (const r of exchangeRates) m.set(r.currency, r.rateToBase);
-    return m;
-  }, [exchangeRates]);
 
   const currencyChoices = useMemo(() => {
-    const fixed = exchangeRates.map((r) => r.currency);
-    const others = CURRENCY_OPTIONS.filter((c) => c !== trip.currency && !rateMap.has(c));
-    return { base: trip.currency, fixed, others };
-  }, [trip.currency, exchangeRates, rateMap]);
+    const used = activeCurrencies.filter((c) => c !== trip.currency);
+    const others = CURRENCY_OPTIONS.filter(
+      (c) => c !== trip.currency && !used.includes(c)
+    );
+    return { base: trip.currency, used, others };
+  }, [trip.currency, activeCurrencies]);
 
   const [title, setTitle] = useState(expense?.title || '');
   const [category, setCategory] = useState(expense?.category || 'food');
-  const [originalCurrency, setOriginalCurrency] = useState(
-    expense?.originalCurrency || trip.currency
-  );
-  const [splitCurrency, setSplitCurrency] = useState('original');
-  const [amountStr, setAmountStr] = useState(
-    expense ? centsToInput(expense.originalAmountCents ?? expense.amountCents) : ''
-  );
-  const [exchangeRateStr, setExchangeRateStr] = useState(() => {
-    if (expense && expense.originalCurrency && expense.originalCurrency !== trip.currency) {
-      return formatRate(expense.exchangeRate);
-    }
-    return '';
-  });
-  const [saveAsTripRate, setSaveAsTripRate] = useState(false);
+  const [currency, setCurrency] = useState(expense?.currency || trip.currency);
+  const [amountStr, setAmountStr] = useState(expense ? centsToInput(expense.amountCents) : '');
   const [spentAtLocal, setSpentAtLocal] = useState(toLocalDateTimeInput(expense?.spentAt));
   const [paidBy, setPaidBy] = useState(() => {
     if (expense) return expense.paidFromPool ? 'pool' : String(expense.paidByMemberId);
@@ -705,7 +754,8 @@ function ExpenseFormModal({ trip, members, exchangeRates = [], expense, onClose,
     ) {
       return String(trip.keyPayerMemberId);
     }
-    if ((trip.summary?.poolBalanceCents || 0) > 0) return 'pool';
+    const defaultPool = poolByCurrency.find((p) => p.currency === trip.currency)?.balanceCents || 0;
+    if (defaultPool > 0) return 'pool';
     return String(trip.myMemberId || members[0]?.id || 'pool');
   });
   const [splitType, setSplitType] = useState(expense?.splitType || 'equal');
@@ -719,7 +769,7 @@ function ExpenseFormModal({ trip, members, exchangeRates = [], expense, onClose,
     const map = {};
     if (expense && expense.splitType === 'exact') {
       for (const s of expense.splits) {
-        map[s.memberId] = centsToInput(s.originalAmountCents ?? s.amountCents);
+        map[s.memberId] = centsToInput(s.amountCents);
       }
     }
     return map;
@@ -738,90 +788,14 @@ function ExpenseFormModal({ trip, members, exchangeRates = [], expense, onClose,
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
 
-  const isForeign = originalCurrency !== trip.currency;
-  const savedFixedRate = rateMap.get(originalCurrency);
-  const parsedRate = isForeign ? Number(exchangeRateStr) : 1;
-  const effectiveRate =
-    isForeign && Number.isFinite(parsedRate) && parsedRate > 0 ? parsedRate : 0;
+  const amountCents = parseAmountToCents(amountStr) || 0;
+  const selectedPoolBalance =
+    poolByCurrency.find((p) => p.currency === currency)?.balanceCents || 0;
 
-  const originalAmountCents = parseAmountToCents(amountStr) || 0;
-  const amountCents = isForeign
-    ? effectiveRate > 0 && originalAmountCents > 0
-      ? Math.round(originalAmountCents * effectiveRate)
-      : 0
-    : originalAmountCents;
-
-  const useOriginalExact = isForeign && splitCurrency === 'original';
-  const activeSplitCurrency = useOriginalExact ? originalCurrency : trip.currency;
-  const activeSplitTotalCents = useOriginalExact ? originalAmountCents : amountCents;
-
-  function handleCurrencyChange(nextCur) {
-    setOriginalCurrency(nextCur);
-    if (nextCur === trip.currency) {
-      setExchangeRateStr('');
-      setSaveAsTripRate(false);
-      setSplitCurrency('original');
-    } else {
-      setSplitCurrency('original');
-      const fixed = rateMap.get(nextCur);
-      if (fixed) {
-        setExchangeRateStr(formatRate(fixed));
-        setSaveAsTripRate(false);
-      } else {
-        setExchangeRateStr('');
-        setSaveAsTripRate(true);
-      }
-    }
-  }
-
-  function handleSplitCurrencyChange(nextMode) {
-    if (nextMode === splitCurrency) return;
-    if (splitType === 'exact' && effectiveRate > 0) {
-      const hasFilled = selectedIds.some(
-        (id) => String(exactInputs[id] ?? '').trim() !== ''
-      );
-      if (hasFilled) {
-        const fromTotal = splitCurrency === 'original' ? originalAmountCents : amountCents;
-        const toTotal = nextMode === 'original' ? originalAmountCents : amountCents;
-        const parsedEntries = selectedIds.map((id) => ({
-          id,
-          cents: parseNonNegativeToCents(exactInputs[id]) ?? 0,
-        }));
-        const currentSum = parsedEntries.reduce((s, item) => s + item.cents, 0);
-        const nextInputs = { ...exactInputs };
-        if (fromTotal > 0 && currentSum === fromTotal && toTotal > 0) {
-          const converted = distributeProportional(
-            toTotal,
-            parsedEntries.map((item) => ({ id: item.id, weight: item.cents }))
-          );
-          for (const item of parsedEntries) {
-            nextInputs[item.id] = centsToInput(converted[item.id] ?? 0);
-          }
-        } else {
-          for (const item of parsedEntries) {
-            if (String(exactInputs[item.id] ?? '').trim() === '') continue;
-            const convertedCents =
-              nextMode === 'base'
-                ? Math.round(item.cents * effectiveRate)
-                : Math.round(item.cents / effectiveRate);
-            nextInputs[item.id] = centsToInput(convertedCents);
-          }
-        }
-        setExactInputs(nextInputs);
-      }
-    }
-    setSplitCurrency(nextMode);
-  }
-
-  const { originalPreviewByMember, basePreviewByMember } = useMemo(() => {
-    if (selectedIds.length === 0) {
-      return { originalPreviewByMember: {}, basePreviewByMember: {} };
-    }
+  const previewByMember = useMemo(() => {
+    if (selectedIds.length === 0) return {};
     if (splitType === 'equal') {
-      return {
-        originalPreviewByMember: distributeEqual(originalAmountCents, selectedIds),
-        basePreviewByMember: distributeEqual(amountCents, selectedIds),
-      };
+      return distributeEqual(amountCents, selectedIds);
     }
     if (splitType === 'shares') {
       const shareItems = selectedIds.map((id) => ({
@@ -829,74 +803,20 @@ function ExpenseFormModal({ trip, members, exchangeRates = [], expense, onClose,
         weight: Math.max(0, Number(shareInputs[id]) || 0),
       }));
       const totalW = shareItems.reduce((s, item) => s + item.weight, 0);
-      if (totalW <= 0) {
-        return { originalPreviewByMember: {}, basePreviewByMember: {} };
-      }
-      return {
-        originalPreviewByMember: distributeProportional(originalAmountCents, shareItems),
-        basePreviewByMember: distributeProportional(amountCents, shareItems),
-      };
+      if (totalW <= 0) return {};
+      return distributeProportional(amountCents, shareItems);
     }
-
-    // Exact mode
-    const parsedEntries = selectedIds.map((id) => ({
-      id,
-      cents: parseNonNegativeToCents(exactInputs[id]) ?? 0,
-    }));
-    const enteredMap = {};
-    let enteredSum = 0;
-    for (const item of parsedEntries) {
-      enteredMap[item.id] = item.cents;
-      enteredSum += item.cents;
+    const out = {};
+    for (const id of selectedIds) {
+      out[id] = parseNonNegativeToCents(exactInputs[id]) ?? 0;
     }
-
-    if (!isForeign) {
-      return { originalPreviewByMember: enteredMap, basePreviewByMember: enteredMap };
-    }
-
-    if (splitCurrency === 'original') {
-      let baseMap = {};
-      if (originalAmountCents > 0 && enteredSum === originalAmountCents && amountCents > 0) {
-        baseMap = distributeProportional(
-          amountCents,
-          parsedEntries.map((item) => ({ id: item.id, weight: item.cents }))
-        );
-      } else if (effectiveRate > 0) {
-        for (const item of parsedEntries) {
-          baseMap[item.id] = Math.round(item.cents * effectiveRate);
-        }
-      }
-      return { originalPreviewByMember: enteredMap, basePreviewByMember: baseMap };
-    }
-
-    let origMap = {};
-    if (amountCents > 0 && enteredSum === amountCents && originalAmountCents > 0) {
-      origMap = distributeProportional(
-        originalAmountCents,
-        parsedEntries.map((item) => ({ id: item.id, weight: item.cents }))
-      );
-    } else if (effectiveRate > 0) {
-      for (const item of parsedEntries) {
-        origMap[item.id] = Math.round(item.cents / effectiveRate);
-      }
-    }
-    return { originalPreviewByMember: origMap, basePreviewByMember: enteredMap };
-  }, [
-    originalAmountCents,
-    amountCents,
-    selectedIds,
-    splitType,
-    splitCurrency,
-    isForeign,
-    effectiveRate,
-    exactInputs,
-    shareInputs,
-  ]);
+    return out;
+  }, [amountCents, selectedIds, splitType, exactInputs, shareInputs]);
 
   const exactSumCents =
     splitType === 'exact'
       ? selectedIds.reduce((s, id) => s + (parseNonNegativeToCents(exactInputs[id]) ?? 0), 0)
-      : activeSplitTotalCents;
+      : amountCents;
 
   function toggleMember(memberId) {
     setSelectedIds((prev) =>
@@ -907,16 +827,8 @@ function ExpenseFormModal({ trip, members, exchangeRates = [], expense, onClose,
   async function handleSubmit(e) {
     e.preventDefault();
     setError('');
-    if (!originalAmountCents || originalAmountCents <= 0) {
+    if (!amountCents || amountCents <= 0) {
       setError('Please enter a valid positive amount.');
-      return;
-    }
-    if (isForeign && (!effectiveRate || effectiveRate <= 0)) {
-      setError(`Please enter a positive exchange rate for ${originalCurrency} to ${trip.currency}.`);
-      return;
-    }
-    if (amountCents <= 0) {
-      setError('Converted trip amount must be at least 0.01.');
       return;
     }
     if (selectedIds.length === 0) {
@@ -925,14 +837,11 @@ function ExpenseFormModal({ trip, members, exchangeRates = [], expense, onClose,
     }
 
     let splitsPayload;
-    let payloadSplitCurrency = 'base';
     if (splitType === 'equal') {
       splitsPayload = selectedIds.map((memberId) => ({ memberId }));
     } else if (splitType === 'exact') {
       splitsPayload = [];
       let sum = 0;
-      const submitInOriginal = isForeign && splitCurrency === 'original';
-      payloadSplitCurrency = submitInOriginal ? 'original' : 'base';
       for (const memberId of selectedIds) {
         const c = parseNonNegativeToCents(exactInputs[memberId]);
         if (c === null) {
@@ -940,17 +849,13 @@ function ExpenseFormModal({ trip, members, exchangeRates = [], expense, onClose,
           return;
         }
         sum += c;
-        splitsPayload.push(
-          submitInOriginal ? { memberId, originalAmountCents: c } : { memberId, amountCents: c }
-        );
+        splitsPayload.push({ memberId, amountCents: c });
       }
-      const expectedTotal = submitInOriginal ? originalAmountCents : amountCents;
-      const expectedCurrency = submitInOriginal ? originalCurrency : trip.currency;
-      if (sum !== expectedTotal) {
+      if (sum !== amountCents) {
         setError(
-          `Exact splits total ${formatMoney(sum, expectedCurrency)}, must equal ${formatMoney(
-            expectedTotal,
-            expectedCurrency
+          `Exact splits total ${formatMoney(sum, currency)}, must equal ${formatMoney(
+            amountCents,
+            currency
           )}.`
         );
         return;
@@ -971,12 +876,8 @@ function ExpenseFormModal({ trip, members, exchangeRates = [], expense, onClose,
     const formData = new FormData();
     formData.set('title', title.trim());
     formData.set('category', category);
-    formData.set('originalCurrency', originalCurrency);
-    formData.set('originalAmountCents', String(originalAmountCents));
-    if (isForeign) {
-      formData.set('exchangeRate', String(effectiveRate));
-      if (saveAsTripRate) formData.set('saveAsTripRate', 'true');
-    }
+    formData.set('currency', currency);
+    formData.set('amountCents', String(amountCents));
     formData.set(
       'spentAt',
       spentAtLocal ? new Date(spentAtLocal).toISOString() : new Date().toISOString()
@@ -984,7 +885,6 @@ function ExpenseFormModal({ trip, members, exchangeRates = [], expense, onClose,
     formData.set('paidFromPool', paidFromPool ? 'true' : 'false');
     if (!paidFromPool) formData.set('paidByMemberId', paidBy);
     formData.set('splitType', splitType);
-    formData.set('splitCurrency', payloadSplitCurrency);
     formData.set('splits', JSON.stringify(splitsPayload));
     formData.set('notes', notes.trim());
     if (receiptFile) {
@@ -1062,20 +962,20 @@ function ExpenseFormModal({ trip, members, exchangeRates = [], expense, onClose,
               id="exp-currency"
               className="select"
               aria-label="Expense currency"
-              value={originalCurrency}
-              onChange={(e) => handleCurrencyChange(e.target.value)}
+              value={currency}
+              onChange={(e) => setCurrency(e.target.value)}
             >
               <option value={currencyChoices.base}>{currencyChoices.base}</option>
-              {currencyChoices.fixed.length > 0 && (
-                <optgroup label="Trip Fixed Rates">
-                  {currencyChoices.fixed.map((c) => (
+              {currencyChoices.used.length > 0 && (
+                <optgroup label="Used in this trip">
+                  {currencyChoices.used.map((c) => (
                     <option key={c} value={c}>
-                      {c} ★
+                      {c}
                     </option>
                   ))}
                 </optgroup>
               )}
-              <optgroup label="Other Currencies">
+              <optgroup label="Other currencies">
                 {currencyChoices.others.map((c) => (
                   <option key={c} value={c}>
                     {c}
@@ -1095,63 +995,6 @@ function ExpenseFormModal({ trip, members, exchangeRates = [], expense, onClose,
             />
           </div>
         </div>
-
-        {isForeign && (
-          <div className="conversion-box" id="exp-conversion-box">
-            <div className="field">
-              <label htmlFor="exp-exchange-rate">
-                Exchange rate (1 {originalCurrency} = ? {trip.currency})
-              </label>
-              <input
-                id="exp-exchange-rate"
-                className="input mono"
-                type="number"
-                step="any"
-                min="0.000001"
-                placeholder={savedFixedRate ? formatRate(savedFixedRate) : 'e.g., 0.0300'}
-                required
-                value={exchangeRateStr}
-                onChange={(e) => setExchangeRateStr(e.target.value)}
-              />
-              {effectiveRate > 0 && effectiveRate < 0.2 && (
-                <span className="field-hint">
-                  100 {originalCurrency} = {formatRate(effectiveRate * 100)} {trip.currency}
-                </span>
-              )}
-            </div>
-
-            <div className="conversion-summary">
-              <span>
-                {savedFixedRate && Number(savedFixedRate) === effectiveRate
-                  ? 'Using trip fixed rate'
-                  : 'Converted to trip currency'}
-              </span>
-              <span className="conversion-converted" id="exp-converted-total">
-                = {formatMoney(amountCents, trip.currency)}
-              </span>
-            </div>
-
-            <label
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 8,
-                fontSize: '0.84rem',
-                fontWeight: 500,
-                cursor: 'pointer',
-              }}
-            >
-              <input
-                id="exp-save-rate"
-                type="checkbox"
-                checked={saveAsTripRate}
-                onChange={(e) => setSaveAsTripRate(e.target.checked)}
-                style={{ width: 17, height: 17, accentColor: 'var(--primary)' }}
-              />
-              Save as fixed rate for {originalCurrency} on this trip
-            </label>
-          </div>
-        )}
 
         <div className="input-row two-col">
           <div className="field">
@@ -1174,7 +1017,7 @@ function ExpenseFormModal({ trip, members, exchangeRates = [], expense, onClose,
               onChange={(e) => setPaidBy(e.target.value)}
             >
               <option value="pool">
-                Shared Pool ({formatMoney(trip.summary?.poolBalanceCents || 0, trip.currency)})
+                Shared Pool ({formatMoney(selectedPoolBalance, currency)})
               </option>
               {members.map((m) => {
                 const isKeyPayer =
@@ -1193,39 +1036,7 @@ function ExpenseFormModal({ trip, members, exchangeRates = [], expense, onClose,
 
         <div className="field">
           <div className="split-header-row">
-            <span className="field-label">
-              {isForeign
-                ? `Split between members (in ${
-                    splitType === 'exact' ? activeSplitCurrency : originalCurrency
-                  })`
-                : 'Split between members'}
-            </span>
-            {isForeign && splitType === 'exact' && (
-              <div
-                className="split-currency-toggle"
-                role="group"
-                aria-label="Exact split input currency"
-              >
-                <button
-                  id="split-currency-original"
-                  type="button"
-                  className={splitCurrency === 'original' ? 'active' : ''}
-                  aria-pressed={splitCurrency === 'original'}
-                  onClick={() => handleSplitCurrencyChange('original')}
-                >
-                  {originalCurrency}
-                </button>
-                <button
-                  id="split-currency-base"
-                  type="button"
-                  className={splitCurrency === 'base' ? 'active' : ''}
-                  aria-pressed={splitCurrency === 'base'}
-                  onClick={() => handleSplitCurrencyChange('base')}
-                >
-                  {trip.currency}
-                </button>
-              </div>
-            )}
+            <span className="field-label">Split between members ({currency})</span>
           </div>
           <div className="segmented" role="tablist" aria-label="Split mode">
             {['equal', 'exact', 'shares'].map((mode) => (
@@ -1243,13 +1054,6 @@ function ExpenseFormModal({ trip, members, exchangeRates = [], expense, onClose,
           <div className="split-list" style={{ marginTop: 8 }}>
             {members.map((m) => {
               const checked = selectedIds.includes(m.id);
-              const convertedForExact =
-                splitCurrency === 'original'
-                  ? basePreviewByMember[m.id] || 0
-                  : originalPreviewByMember[m.id] || 0;
-              const convertedCurrencyForExact =
-                splitCurrency === 'original' ? trip.currency : originalCurrency;
-              const hasExactValue = String(exactInputs[m.id] ?? '').trim() !== '';
               return (
                 <div key={m.id} className="split-row">
                   <label>
@@ -1263,21 +1067,14 @@ function ExpenseFormModal({ trip, members, exchangeRates = [], expense, onClose,
                     </span>
                   </label>
                   {checked && splitType === 'equal' && (
-                    <div className="split-preview-stack">
-                      <span className="split-preview">
-                        {formatMoney(originalPreviewByMember[m.id] || 0, originalCurrency)}
-                      </span>
-                      {isForeign && amountCents > 0 && (
-                        <span className="split-preview-sub">
-                          ≈ {formatMoney(basePreviewByMember[m.id] || 0, trip.currency)}
-                        </span>
-                      )}
-                    </div>
+                    <span className="split-preview">
+                      {formatMoney(previewByMember[m.id] || 0, currency)}
+                    </span>
                   )}
                   {checked && splitType === 'exact' && (
                     <div className="split-exact-wrap">
                       <div className="split-exact-input-row">
-                        <span className="split-exact-currency">{activeSplitCurrency}</span>
+                        <span className="split-exact-currency">{currency}</span>
                         <input
                           id={`exp-exact-${m.id}`}
                           type="text"
@@ -1290,11 +1087,6 @@ function ExpenseFormModal({ trip, members, exchangeRates = [], expense, onClose,
                           }
                         />
                       </div>
-                      {isForeign && effectiveRate > 0 && hasExactValue && (
-                        <span className="split-preview-sub">
-                          ≈ {formatMoney(convertedForExact, convertedCurrencyForExact)}
-                        </span>
-                      )}
                     </div>
                   )}
                   {checked && splitType === 'shares' && (
@@ -1310,39 +1102,31 @@ function ExpenseFormModal({ trip, members, exchangeRates = [], expense, onClose,
                           setShareInputs((prev) => ({ ...prev, [m.id]: e.target.value }))
                         }
                       />
-                      <div className="split-preview-stack">
-                        <span className="split-preview">
-                          {formatMoney(originalPreviewByMember[m.id] || 0, originalCurrency)}
-                        </span>
-                        {isForeign && amountCents > 0 && (
-                          <span className="split-preview-sub">
-                            ≈ {formatMoney(basePreviewByMember[m.id] || 0, trip.currency)}
-                          </span>
-                        )}
-                      </div>
+                      <span className="split-preview">
+                        {formatMoney(previewByMember[m.id] || 0, currency)}
+                      </span>
                     </div>
                   )}
                 </div>
               );
             })}
           </div>
-          {splitType === 'exact' && activeSplitTotalCents > 0 && (
+          {splitType === 'exact' && amountCents > 0 && (
             <span
               id="exp-exact-assigned"
               className="field-hint"
               style={{
-                color: exactSumCents === activeSplitTotalCents ? 'var(--pool)' : 'var(--danger)',
+                color: exactSumCents === amountCents ? 'var(--pool)' : 'var(--danger)',
               }}
             >
-              Assigned: {formatMoney(exactSumCents, activeSplitCurrency)} /{' '}
-              {formatMoney(activeSplitTotalCents, activeSplitCurrency)}
-              {exactSumCents !== activeSplitTotalCents && (
+              Assigned: {formatMoney(exactSumCents, currency)} / {formatMoney(amountCents, currency)}
+              {exactSumCents !== amountCents && (
                 <>
                   {' '}
                   (
-                  {exactSumCents < activeSplitTotalCents
-                    ? `${formatMoney(activeSplitTotalCents - exactSumCents, activeSplitCurrency)} left`
-                    : `${formatMoney(exactSumCents - activeSplitTotalCents, activeSplitCurrency)} over`}
+                  {exactSumCents < amountCents
+                    ? `${formatMoney(amountCents - exactSumCents, currency)} left`
+                    : `${formatMoney(exactSumCents - amountCents, currency)} over`}
                   )
                 </>
               )}

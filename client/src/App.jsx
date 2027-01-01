@@ -219,7 +219,11 @@ export default function App() {
                   {activeTripMeta?.name || 'Trip'}
                 </span>
                 {activeTripMeta?.currency && (
-                  <span className="badge badge-primary">{activeTripMeta.currency}</span>
+                  <span className="badge badge-primary">
+                    {activeTripMeta.summary?.currencies?.length > 1
+                      ? activeTripMeta.summary.currencies.join(' · ')
+                      : activeTripMeta.currency}
+                  </span>
                 )}
               </div>
             ) : (

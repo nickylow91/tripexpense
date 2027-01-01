@@ -2,11 +2,11 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   AccountingError,
+  calculateMultiCurrencyTripBalances,
   calculateTripBalances,
-  computeMultiCurrencySplits,
   computeSplits,
-  convertToBaseCents,
   rescaleExactSplits,
+  sortCurrencies,
 } from '../src/services/accounting.js';
 
 describe('computeSplits', () => {
@@ -403,19 +403,161 @@ describe('calculateTripBalances', () => {
   });
 });
 
-describe('convertToBaseCents & rescaleExactSplits', () => {
-  it('converts foreign currencies to trip base cents accurately', () => {
-    // 5000.00 JPY (= 500000 cents) * 0.03 MYR/JPY = 150.00 MYR (15000 cents)
-    assert.equal(convertToBaseCents(500000, 0.03), 15000);
-    // 100.00 USD * 4.455 = 445.50 MYR
-    assert.equal(convertToBaseCents(10000, 4.455), 44550);
-    // Rounding to nearest cent
-    assert.equal(convertToBaseCents(1000, 0.3333), 333);
+describe('sortCurrencies & calculateMultiCurrencyTripBalances', () => {
+  const members = [
+    { id: 1, display_name: 'Alice', user_id: 1, access_level: 'write' },
+    { id: 2, display_name: 'Bob', user_id: 2, access_level: 'read' },
+    { id: 3, display_name: 'Charlie', user_id: 3, access_level: 'write' },
+  ];
 
-    assert.throws(() => convertToBaseCents(0, 4.5), AccountingError);
-    assert.throws(() => convertToBaseCents(1000, 0), AccountingError);
-    assert.throws(() => convertToBaseCents(1000, -1.2), AccountingError);
-    assert.throws(() => convertToBaseCents(1, 0.0001), AccountingError);
+  it('sorts currencies with default currency first and deduplicates codes', () => {
+    assert.deepEqual(sortCurrencies(['myr', 'JPY', 'usd', 'MYR', ''], 'JPY'), ['JPY', 'MYR', 'USD']);
+    assert.deepEqual(sortCurrencies(['sgd', 'aud'], 'JPY'), ['AUD', 'SGD']);
+  });
+
+  it('tracks JPY and MYR completely independently with per-currency balance invariants', () => {
+    const expenses = [
+      // JPY 1,000,000.00 paid from pool, split 500k / 500k between Alice and Bob
+      { id: 1, currency: 'JPY', amount_cents: 100000000, paid_from_pool: 1, paid_by_member_id: null },
+      // MYR 1,500.00 paid by Alice, split 500 / 500 / 500
+      { id: 2, currency: 'MYR', amount_cents: 150000, paid_from_pool: 0, paid_by_member_id: 1 },
+    ];
+    const splits = [
+      { expense_id: 1, member_id: 1, amount_cents: 50000000 },
+      { expense_id: 1, member_id: 2, amount_cents: 50000000 },
+      { expense_id: 2, member_id: 1, amount_cents: 50000 },
+      { expense_id: 2, member_id: 2, amount_cents: 50000 },
+      { expense_id: 2, member_id: 3, amount_cents: 50000 },
+    ];
+    const poolTransactions = [
+      // Positive JPY pool: 1,200,000 deposited - 1,000,000 spent = +200,000 left
+      { id: 1, member_id: 1, type: 'deposit', currency: 'JPY', amount_cents: 120000000 },
+      // Overdrawn MYR pool: 200 deposited, 0 spent? Add a pool expense below to test mixed pool states
+      { id: 2, member_id: 2, type: 'deposit', currency: 'MYR', amount_cents: 20000 },
+    ];
+    expenses.push({
+      id: 3,
+      currency: 'MYR',
+      amount_cents: 50000,
+      paid_from_pool: 1,
+      paid_by_member_id: null,
+    });
+    splits.push(
+      { expense_id: 3, member_id: 1, amount_cents: 25000 },
+      { expense_id: 3, member_id: 2, amount_cents: 25000 }
+    );
+    // MYR pool balance: 20000 - 50000 = -30000 (overdrawn)
+
+    const calc = calculateMultiCurrencyTripBalances({
+      members,
+      expenses,
+      splits,
+      poolTransactions,
+      defaultCurrency: 'JPY',
+    });
+
+    assert.deepEqual(calc.currencies, ['JPY', 'MYR']);
+    assert.equal(calc.byCurrency.JPY.pool.totalExpenseCents, 100000000);
+    assert.equal(calc.byCurrency.JPY.pool.balanceCents, 20000000);
+    assert.equal(calc.byCurrency.MYR.pool.totalExpenseCents, 200000);
+    assert.equal(calc.byCurrency.MYR.pool.balanceCents, -30000);
+
+    for (const cur of calc.currencies) {
+      const c = calc.byCurrency[cur];
+      const memberSum = c.members.reduce((s, m) => s + m.netBalanceCents, 0);
+      assert.equal(memberSum, c.pool.balanceCents);
+    }
+
+    assert.ok(calc.byCurrency.JPY.suggestedTransfers.some((t) => t.kind === 'pool_refund' && t.currency === 'JPY'));
+    assert.ok(calc.byCurrency.MYR.suggestedTransfers.some((t) => t.kind === 'pool_topup' && t.currency === 'MYR'));
+
+    // Verify applying all suggested transfers zeroes out BOTH currencies independently
+    const nextPool = [...poolTransactions];
+    const nextSettlements = [];
+    for (const t of calc.suggestedTransfers) {
+      if (t.kind === 'pool_refund') {
+        nextPool.push({
+          id: nextPool.length + 1,
+          member_id: t.toMemberId,
+          type: 'refund',
+          currency: t.currency,
+          amount_cents: t.amountCents,
+        });
+      } else if (t.kind === 'pool_topup') {
+        nextPool.push({
+          id: nextPool.length + 1,
+          member_id: t.fromMemberId,
+          type: 'deposit',
+          currency: t.currency,
+          amount_cents: t.amountCents,
+        });
+      } else {
+        nextSettlements.push({
+          id: nextSettlements.length + 1,
+          from_member_id: t.fromMemberId,
+          to_member_id: t.toMemberId,
+          currency: t.currency,
+          amount_cents: t.amountCents,
+        });
+      }
+    }
+
+    const zeroed = calculateMultiCurrencyTripBalances({
+      members,
+      expenses,
+      splits,
+      poolTransactions: nextPool,
+      settlements: nextSettlements,
+      defaultCurrency: 'JPY',
+    });
+    assert.equal(zeroed.suggestedTransfers.length, 0);
+    for (const cur of zeroed.currencies) {
+      assert.equal(zeroed.byCurrency[cur].pool.balanceCents, 0);
+      for (const m of zeroed.byCurrency[cur].members) {
+        assert.equal(m.netBalanceCents, 0);
+      }
+    }
+  });
+
+  it('routes Key Payer transfers independently per currency', () => {
+    const expenses = [
+      { id: 1, currency: 'JPY', amount_cents: 60000, paid_from_pool: 0, paid_by_member_id: 1 },
+      { id: 2, currency: 'MYR', amount_cents: 9000, paid_from_pool: 0, paid_by_member_id: 3 },
+    ];
+    const splits = [
+      { expense_id: 1, member_id: 1, amount_cents: 20000 },
+      { expense_id: 1, member_id: 2, amount_cents: 20000 },
+      { expense_id: 1, member_id: 3, amount_cents: 20000 },
+      { expense_id: 2, member_id: 1, amount_cents: 3000 },
+      { expense_id: 2, member_id: 2, amount_cents: 3000 },
+      { expense_id: 2, member_id: 3, amount_cents: 3000 },
+    ];
+
+    const calc = calculateMultiCurrencyTripBalances({
+      members,
+      expenses,
+      splits,
+      keyPayerMemberId: 1,
+      defaultCurrency: 'JPY',
+    });
+    assert.equal(calc.keyPayerMemberId, 1);
+
+    // JPY: Bob & Charlie owe Alice 200.00 each
+    assert.deepEqual(
+      calc.byCurrency.JPY.suggestedTransfers.map((t) => ({ from: t.fromName, to: t.toName, amount: t.amountCents, cur: t.currency })),
+      [
+        { from: 'Bob', to: 'Alice', amount: 20000, cur: 'JPY' },
+        { from: 'Charlie', to: 'Alice', amount: 20000, cur: 'JPY' },
+      ]
+    );
+    // MYR: Bob owes Alice 30.00, Alice owes Charlie 60.00
+    assert.deepEqual(
+      calc.byCurrency.MYR.suggestedTransfers.map((t) => ({ from: t.fromName, to: t.toName, amount: t.amountCents, cur: t.currency })),
+      [
+        { from: 'Bob', to: 'Alice', amount: 3000, cur: 'MYR' },
+        { from: 'Alice', to: 'Charlie', amount: 6000, cur: 'MYR' },
+      ]
+    );
   });
 
   it('rescales exact splits proportionally while keeping zeros at zero', () => {
@@ -439,108 +581,3 @@ describe('convertToBaseCents & rescaleExactSplits', () => {
   });
 });
 
-describe('computeMultiCurrencySplits', () => {
-  it('validates exact splits in original currency and converts proportionally to base cents', () => {
-    // Example: Trip in JPY, expense MYR 100.00 (10000 cents) -> JPY 3500.00 (350000 cents)
-    const splits = computeMultiCurrencySplits({
-      amountCents: 350000,
-      originalAmountCents: 10000,
-      splitType: 'exact',
-      splitCurrency: 'original',
-      splits: [
-        { memberId: 1, originalAmountCents: 3000 },
-        { memberId: 2, originalAmountCents: 7000 },
-      ],
-    });
-    assert.deepEqual(splits, [
-      { memberId: 1, amountCents: 105000, originalAmountCents: 3000, shareWeight: 1 },
-      { memberId: 2, amountCents: 245000, originalAmountCents: 7000, shareWeight: 1 },
-    ]);
-
-    // Tricky 3-way rounding & exact sum equality in both currencies
-    const threeWay = computeMultiCurrencySplits({
-      amountCents: 1000,
-      originalAmountCents: 10000,
-      splitType: 'exact',
-      splitCurrency: 'original',
-      splits: [
-        { memberId: 1, originalAmountCents: 3334 },
-        { memberId: 2, originalAmountCents: 3333 },
-        { memberId: 3, originalAmountCents: 3333 },
-      ],
-    });
-    assert.equal(threeWay.reduce((s, x) => s + x.originalAmountCents, 0), 10000);
-    assert.equal(threeWay.reduce((s, x) => s + x.amountCents, 0), 1000);
-
-    // Zero-cent member stays strictly at zero in both currencies
-    const withZero = computeMultiCurrencySplits({
-      amountCents: 350000,
-      originalAmountCents: 10000,
-      splitType: 'exact',
-      splitCurrency: 'original',
-      splits: [
-        { memberId: 1, originalAmountCents: 10000 },
-        { memberId: 2, originalAmountCents: 0 },
-      ],
-    });
-    assert.deepEqual(withZero, [
-      { memberId: 1, amountCents: 350000, originalAmountCents: 10000, shareWeight: 1 },
-      { memberId: 2, amountCents: 0, originalAmountCents: 0, shareWeight: 1 },
-    ]);
-  });
-
-  it('throws AccountingError when original exact splits do not match original total', () => {
-    assert.throws(
-      () =>
-        computeMultiCurrencySplits({
-          amountCents: 350000,
-          originalAmountCents: 10000,
-          splitType: 'exact',
-          splitCurrency: 'original',
-          splits: [
-            { memberId: 1, originalAmountCents: 3000 },
-            { memberId: 2, originalAmountCents: 6000 },
-          ],
-        }),
-      AccountingError
-    );
-  });
-
-  it('supports equal, shares, and legacy base-currency exact splits', () => {
-    const eq = computeMultiCurrencySplits({
-      amountCents: 1000,
-      originalAmountCents: 10000,
-      splitType: 'equal',
-      splits: [{ memberId: 1 }, { memberId: 2 }, { memberId: 3 }],
-    });
-    assert.equal(eq.reduce((s, x) => s + x.amountCents, 0), 1000);
-    assert.equal(eq.reduce((s, x) => s + x.originalAmountCents, 0), 10000);
-
-    const sh = computeMultiCurrencySplits({
-      amountCents: 1000,
-      originalAmountCents: 300,
-      splitType: 'shares',
-      splits: [
-        { memberId: 1, shareWeight: 1 },
-        { memberId: 2, shareWeight: 2 },
-      ],
-    });
-    assert.equal(sh.reduce((s, x) => s + x.amountCents, 0), 1000);
-    assert.equal(sh.reduce((s, x) => s + x.originalAmountCents, 0), 300);
-
-    const baseExact = computeMultiCurrencySplits({
-      amountCents: 1000,
-      originalAmountCents: 200,
-      splitType: 'exact',
-      splitCurrency: 'base',
-      splits: [
-        { memberId: 1, amountCents: 250 },
-        { memberId: 2, amountCents: 750 },
-      ],
-    });
-    assert.deepEqual(baseExact, [
-      { memberId: 1, amountCents: 250, originalAmountCents: 50, shareWeight: 1 },
-      { memberId: 2, amountCents: 750, originalAmountCents: 150, shareWeight: 1 },
-    ]);
-  });
-});

@@ -1,12 +1,7 @@
 import express from 'express';
 import { withTransaction } from '../db.js';
 import { requireAuth, requireTripAccess } from '../middleware/auth.js';
-import {
-  AccountingError,
-  computeMultiCurrencySplits,
-  convertToBaseCents,
-  rescaleExactSplits,
-} from '../services/accounting.js';
+import { sortCurrencies } from '../services/accounting.js';
 import {
   formatUser,
   generateUnusablePasswordHash,
@@ -36,60 +31,115 @@ function formatMember(row) {
   };
 }
 
-function formatRate(row) {
-  return {
-    id: row.id,
-    tripId: row.trip_id,
-    currency: row.currency,
-    rateToBase: Number(row.rate_to_base),
-    note: row.note || '',
-    updatedBy: row.updated_by,
-    updatedAt: row.updated_at,
-  };
-}
-
-function getTripRates(db, tripId) {
-  return db
-    .prepare('SELECT * FROM trip_exchange_rates WHERE trip_id = ? ORDER BY currency ASC')
-    .all(tripId)
-    .map(formatRate);
-}
-
-function getTripSummary(db, tripId) {
-  const expenseStats = db
+function getTripSummary(db, tripId, defaultCurrency) {
+  const expRows = db
     .prepare(
       `SELECT
+         COALESCE(NULLIF(currency, ''), ?) AS cur,
          COALESCE(SUM(amount_cents), 0) AS total_expense_cents,
          COALESCE(SUM(CASE WHEN paid_from_pool = 1 THEN amount_cents ELSE 0 END), 0) AS pool_spent_cents,
-         COUNT(*) AS expense_count
-       FROM expenses WHERE trip_id = ?`
+         COUNT(*) AS expense_count,
+         COALESCE(SUM(CASE WHEN paid_from_pool = 1 THEN 1 ELSE 0 END), 0) AS pool_expense_count
+       FROM expenses
+       WHERE trip_id = ?
+       GROUP BY cur`
     )
-    .get(tripId);
+    .all(defaultCurrency, tripId);
 
-  const poolStats = db
+  const poolRows = db
     .prepare(
       `SELECT
+         COALESCE(NULLIF(currency, ''), ?) AS cur,
          COALESCE(SUM(CASE WHEN type = 'deposit' THEN amount_cents ELSE 0 END), 0) AS deposited_cents,
-         COALESCE(SUM(CASE WHEN type = 'refund' THEN amount_cents ELSE 0 END), 0) AS refunded_cents
-       FROM pool_transactions WHERE trip_id = ?`
+         COALESCE(SUM(CASE WHEN type = 'refund' THEN amount_cents ELSE 0 END), 0) AS refunded_cents,
+         COUNT(*) AS tx_count
+       FROM pool_transactions
+       WHERE trip_id = ?
+       GROUP BY cur`
     )
-    .get(tripId);
+    .all(defaultCurrency, tripId);
+
+  const settleCurrencies = db
+    .prepare(
+      `SELECT DISTINCT COALESCE(NULLIF(currency, ''), ?) AS cur
+       FROM settlements
+       WHERE trip_id = ?`
+    )
+    .all(defaultCurrency, tripId)
+    .map((r) => r.cur);
 
   const memberCount = db
     .prepare('SELECT COUNT(*) AS count FROM trip_members WHERE trip_id = ?')
     .get(tripId);
 
-  const poolNetDeposited = Number(poolStats.deposited_cents) - Number(poolStats.refunded_cents);
-  const poolSpent = Number(expenseStats.pool_spent_cents);
+  const expByCur = new Map();
+  let totalExpenseCount = 0;
+  for (const r of expRows) {
+    const count = Number(r.expense_count);
+    totalExpenseCount += count;
+    expByCur.set(r.cur, {
+      totalExpenseCents: Number(r.total_expense_cents),
+      poolSpentCents: Number(r.pool_spent_cents),
+      expenseCount: count,
+      poolExpenseCount: Number(r.pool_expense_count),
+    });
+  }
+
+  const poolByCur = new Map();
+  for (const r of poolRows) {
+    poolByCur.set(r.cur, {
+      depositedCents: Number(r.deposited_cents),
+      refundedCents: Number(r.refunded_cents),
+      txCount: Number(r.tx_count),
+    });
+  }
+
+  const observed = [...expByCur.keys(), ...poolByCur.keys(), ...settleCurrencies];
+  const sorted = sortCurrencies(observed, defaultCurrency);
+  const activeCurrencies = sorted.length > 0 ? sorted : [defaultCurrency];
+
+  const spendingByCurrency = [];
+  const poolByCurrency = [];
+
+  for (const cur of activeCurrencies) {
+    const e = expByCur.get(cur);
+    const p = poolByCur.get(cur);
+    if (e && e.expenseCount > 0) {
+      spendingByCurrency.push({
+        currency: cur,
+        totalExpenseCents: e.totalExpenseCents,
+        expenseCount: e.expenseCount,
+      });
+    }
+    const txCount = p?.txCount || 0;
+    const poolExpenseCount = e?.poolExpenseCount || 0;
+    if (txCount > 0 || poolExpenseCount > 0) {
+      const depositedCents = p?.depositedCents || 0;
+      const refundedCents = p?.refundedCents || 0;
+      const spentCents = e?.poolSpentCents || 0;
+      poolByCurrency.push({
+        currency: cur,
+        depositedCents,
+        refundedCents,
+        spentCents,
+        balanceCents: depositedCents - refundedCents - spentCents,
+      });
+    }
+  }
+
+  const defaultSpend =
+    spendingByCurrency.find((x) => x.currency === defaultCurrency)?.totalExpenseCents || 0;
+  const defaultPool =
+    poolByCurrency.find((x) => x.currency === defaultCurrency)?.balanceCents || 0;
 
   return {
     memberCount: Number(memberCount.count),
-    expenseCount: Number(expenseStats.expense_count),
-    totalExpenseCents: Number(expenseStats.total_expense_cents),
-    poolDepositedCents: Number(poolStats.deposited_cents),
-    poolRefundedCents: Number(poolStats.refunded_cents),
-    poolSpentCents: poolSpent,
-    poolBalanceCents: poolNetDeposited - poolSpent,
+    expenseCount: totalExpenseCount,
+    currencies: activeCurrencies,
+    spendingByCurrency,
+    poolByCurrency,
+    totalExpenseCents: defaultSpend,
+    poolBalanceCents: defaultPool,
   };
 }
 
@@ -130,7 +180,7 @@ export function createTripsRouter({ db, config }) {
       createdAt: t.created_at,
       updatedAt: t.updated_at,
       myAccessLevel: req.user.role === 'admin' ? 'write' : t.my_access_level,
-      summary: getTripSummary(db, t.id),
+      summary: getTripSummary(db, t.id, t.currency),
     }));
 
     res.json({ trips });
@@ -230,10 +280,9 @@ export function createTripsRouter({ db, config }) {
           createdAt: trip.created_at,
           updatedAt: trip.updated_at,
           myAccessLevel: 'write',
-          summary: getTripSummary(db, trip.id),
+          summary: getTripSummary(db, trip.id, trip.currency),
         },
         members,
-        exchangeRates: [],
       });
     })
   );
@@ -263,10 +312,9 @@ export function createTripsRouter({ db, config }) {
         updatedAt: trip.updated_at,
         myAccessLevel: req.tripAccessLevel,
         myMemberId: req.tripMember?.id ?? null,
-        summary: getTripSummary(db, trip.id),
+        summary: getTripSummary(db, trip.id, trip.currency),
       },
       members,
-      exchangeRates: getTripRates(db, trip.id),
     });
   });
 
@@ -318,12 +366,6 @@ export function createTripsRouter({ db, config }) {
            SET name = ?, description = ?, currency = ?, key_payer_member_id = ?, updated_at = datetime('now')
            WHERE id = ?`
         ).run(name, description, currency, keyPayerMemberId, trip.id);
-        if (currency !== trip.currency) {
-          db.prepare('DELETE FROM trip_exchange_rates WHERE trip_id = ? AND currency = ?').run(
-            trip.id,
-            currency
-          );
-        }
       });
 
       const updated = db.prepare('SELECT * FROM trips WHERE id = ?').get(trip.id);
@@ -339,9 +381,8 @@ export function createTripsRouter({ db, config }) {
           updatedAt: updated.updated_at,
           myAccessLevel: req.tripAccessLevel,
           myMemberId: req.tripMember?.id ?? null,
-          summary: getTripSummary(db, updated.id),
+          summary: getTripSummary(db, updated.id, updated.currency),
         },
-        exchangeRates: getTripRates(db, updated.id),
       });
     })
   );
@@ -375,7 +416,6 @@ export function createTripsRouter({ db, config }) {
         db.prepare('DELETE FROM expenses WHERE trip_id = ?').run(trip.id);
         db.prepare('DELETE FROM pool_transactions WHERE trip_id = ?').run(trip.id);
         db.prepare('DELETE FROM settlements WHERE trip_id = ?').run(trip.id);
-        db.prepare('DELETE FROM trip_exchange_rates WHERE trip_id = ?').run(trip.id);
         db.prepare('UPDATE trips SET key_payer_member_id = NULL WHERE id = ?').run(trip.id);
         db.prepare('DELETE FROM trip_members WHERE trip_id = ?').run(trip.id);
         db.prepare('DELETE FROM trips WHERE id = ?').run(trip.id);
@@ -385,172 +425,6 @@ export function createTripsRouter({ db, config }) {
         deleteReceiptFile(file, config.uploadDir);
       }
 
-      res.json({ ok: true });
-    })
-  );
-
-  // Fixed Exchange Rates routes
-  router.get('/:tripId/rates', requireTripAccess(db, 'read'), (req, res) => {
-    res.json({
-      baseCurrency: req.trip.currency,
-      rates: getTripRates(db, req.trip.id),
-    });
-  });
-
-  router.put(
-    '/:tripId/rates/:currency',
-    requireTripAccess(db, 'write'),
-    asyncHandler(async (req, res) => {
-      const trip = req.trip;
-      const currency = String(req.params.currency || '')
-        .trim()
-        .toUpperCase()
-        .slice(0, 8);
-      if (!CURRENCY_RE.test(currency)) {
-        throw httpError(400, 'Currency code must be 2–8 alphanumeric characters');
-      }
-      if (currency === trip.currency) {
-        throw httpError(
-          400,
-          `${currency} is already the main currency of this trip (rate is always 1)`
-        );
-      }
-
-      const rateToBase = Number(req.body?.rateToBase);
-      if (!Number.isFinite(rateToBase) || rateToBase <= 0) {
-        throw httpError(400, 'Exchange rate must be a positive number');
-      }
-      const note = String(req.body?.note || '').trim().slice(0, 200);
-      const recalculateExisting = Boolean(req.body?.recalculateExisting);
-
-      let recalculatedCount = 0;
-
-      withTransaction(db, () => {
-        db.prepare(
-          `INSERT INTO trip_exchange_rates (trip_id, currency, rate_to_base, note, updated_by, updated_at)
-           VALUES (?, ?, ?, ?, ?, datetime('now'))
-           ON CONFLICT(trip_id, currency) DO UPDATE SET
-             rate_to_base = excluded.rate_to_base,
-             note = excluded.note,
-             updated_by = excluded.updated_by,
-             updated_at = datetime('now')`
-        ).run(trip.id, currency, rateToBase, note, req.user.id);
-
-        if (recalculateExisting) {
-          const matching = db
-            .prepare(
-              'SELECT * FROM expenses WHERE trip_id = ? AND original_currency = ?'
-            )
-            .all(trip.id, currency);
-
-          const updateExp = db.prepare(
-            `UPDATE expenses
-             SET amount_cents = ?, exchange_rate = ?, updated_at = datetime('now')
-             WHERE id = ?`
-          );
-          const deleteSplits = db.prepare('DELETE FROM expense_splits WHERE expense_id = ?');
-          const insertSplit = db.prepare(
-            `INSERT INTO expense_splits (expense_id, member_id, amount_cents, original_amount_cents, share_weight)
-             VALUES (?, ?, ?, ?, ?)`
-          );
-
-          for (const exp of matching) {
-            const origCents = Number(exp.original_amount_cents ?? exp.amount_cents);
-            let nextBaseCents;
-            try {
-              nextBaseCents = convertToBaseCents(origCents, rateToBase);
-            } catch (err) {
-              if (err instanceof AccountingError) throw httpError(err.status, err.message);
-              throw err;
-            }
-            const existingSplits = db
-              .prepare('SELECT * FROM expense_splits WHERE expense_id = ? ORDER BY member_id ASC')
-              .all(exp.id);
-
-            let newSplits;
-            if (exp.split_type === 'equal') {
-              newSplits = computeMultiCurrencySplits({
-                amountCents: nextBaseCents,
-                originalAmountCents: origCents,
-                splitType: 'equal',
-                splits: existingSplits.map((s) => ({ memberId: s.member_id })),
-              });
-            } else if (exp.split_type === 'shares') {
-              newSplits = computeMultiCurrencySplits({
-                amountCents: nextBaseCents,
-                originalAmountCents: origCents,
-                splitType: 'shares',
-                splits: existingSplits.map((s) => ({
-                  memberId: s.member_id,
-                  shareWeight: s.share_weight,
-                })),
-              });
-            } else {
-              const allHaveOrig =
-                existingSplits.length > 0 &&
-                existingSplits.every(
-                  (s) =>
-                    s.original_amount_cents !== null &&
-                    s.original_amount_cents !== undefined
-                );
-              const origSum = allHaveOrig
-                ? existingSplits.reduce((sum, s) => sum + Number(s.original_amount_cents), 0)
-                : -1;
-              if (allHaveOrig && origSum === origCents) {
-                newSplits = computeMultiCurrencySplits({
-                  amountCents: nextBaseCents,
-                  originalAmountCents: origCents,
-                  splitType: 'exact',
-                  splitCurrency: 'original',
-                  splits: existingSplits.map((s) => ({
-                    memberId: s.member_id,
-                    originalAmountCents: Number(s.original_amount_cents),
-                  })),
-                });
-              } else {
-                const rescaledBase = rescaleExactSplits(existingSplits, nextBaseCents);
-                const rescaledOrig = rescaleExactSplits(existingSplits, origCents);
-                const origByMember = new Map(rescaledOrig.map((s) => [s.memberId, s.amountCents]));
-                newSplits = rescaledBase.map((s) => ({
-                  memberId: s.memberId,
-                  amountCents: s.amountCents,
-                  originalAmountCents: origByMember.get(s.memberId) ?? 0,
-                  shareWeight: 1,
-                }));
-              }
-            }
-
-            updateExp.run(nextBaseCents, rateToBase, exp.id);
-            deleteSplits.run(exp.id);
-            for (const s of newSplits) {
-              insertSplit.run(exp.id, s.memberId, s.amountCents, s.originalAmountCents, s.shareWeight);
-            }
-            recalculatedCount += 1;
-          }
-        }
-
-        db.prepare("UPDATE trips SET updated_at = datetime('now') WHERE id = ?").run(trip.id);
-      });
-
-      const saved = db
-        .prepare('SELECT * FROM trip_exchange_rates WHERE trip_id = ? AND currency = ?')
-        .get(trip.id, currency);
-      res.json({ rate: formatRate(saved), recalculatedCount });
-    })
-  );
-
-  router.delete(
-    '/:tripId/rates/:currency',
-    requireTripAccess(db, 'write'),
-    asyncHandler(async (req, res) => {
-      const currency = String(req.params.currency || '')
-        .trim()
-        .toUpperCase()
-        .slice(0, 8);
-      db.prepare('DELETE FROM trip_exchange_rates WHERE trip_id = ? AND currency = ?').run(
-        req.trip.id,
-        currency
-      );
       res.json({ ok: true });
     })
   );
@@ -902,10 +776,7 @@ export function createTripsRouter({ db, config }) {
         'Category',
         'Paid By / From',
         'To / Split Details',
-        'Original Currency',
-        'Original Amount',
-        'Exchange Rate',
-        'Trip Currency',
+        'Currency',
         'Amount',
         'Has Receipt',
       ]
@@ -915,11 +786,13 @@ export function createTripsRouter({ db, config }) {
 
     for (const e of expenses) {
       const payer = e.paid_from_pool ? 'Shared Pool' : memberById.get(e.paid_by_member_id) || 'Unknown';
+      const cur = e.currency || e.original_currency || trip.currency;
       const splitList = (splitsByExpense.get(e.id) || [])
-        .map((s) => `${memberById.get(s.member_id) || 'Member'}: ${(s.amount_cents / 100).toFixed(2)}`)
+        .map(
+          (s) =>
+            `${memberById.get(s.member_id) || 'Member'}: ${cur} ${(s.amount_cents / 100).toFixed(2)}`
+        )
         .join('; ');
-      const origCur = e.original_currency || trip.currency;
-      const origAmt = e.original_amount_cents ?? e.amount_cents;
       lines.push(
         [
           'Expense',
@@ -928,10 +801,7 @@ export function createTripsRouter({ db, config }) {
           e.category,
           payer,
           splitList,
-          origCur,
-          (origAmt / 100).toFixed(2),
-          Number(e.exchange_rate ?? 1),
-          trip.currency,
+          cur,
           (e.amount_cents / 100).toFixed(2),
           e.receipt_filename ? 'Yes' : 'No',
         ]
@@ -942,6 +812,7 @@ export function createTripsRouter({ db, config }) {
 
     for (const p of poolTxs) {
       const memberName = memberById.get(p.member_id) || 'Unknown';
+      const cur = p.currency || trip.currency;
       lines.push(
         [
           p.type === 'deposit' ? 'Pool Deposit' : 'Pool Refund',
@@ -950,10 +821,7 @@ export function createTripsRouter({ db, config }) {
           'pool',
           p.type === 'deposit' ? memberName : 'Shared Pool',
           p.type === 'deposit' ? 'Shared Pool' : memberName,
-          trip.currency,
-          (p.amount_cents / 100).toFixed(2),
-          1,
-          trip.currency,
+          cur,
           (p.amount_cents / 100).toFixed(2),
           p.receipt_filename ? 'Yes' : 'No',
         ]
@@ -963,6 +831,7 @@ export function createTripsRouter({ db, config }) {
     }
 
     for (const st of settlements) {
+      const cur = st.currency || trip.currency;
       lines.push(
         [
           'Settlement',
@@ -971,10 +840,7 @@ export function createTripsRouter({ db, config }) {
           'settlement',
           memberById.get(st.from_member_id) || 'Unknown',
           memberById.get(st.to_member_id) || 'Unknown',
-          trip.currency,
-          (st.amount_cents / 100).toFixed(2),
-          1,
-          trip.currency,
+          cur,
           (st.amount_cents / 100).toFixed(2),
           'No',
         ]
